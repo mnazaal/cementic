@@ -10,9 +10,10 @@ retrieval with no error anywhere.
 This measures rather than assumes, across text where the two tokenizers diverge
 most, using two independent signals:
 
-1. **Exact count.** The daemon's ``/extras/tokenize/count`` applies the model's
-   own tokenizer, so the budget question is answered directly rather than
-   inferred. This is the primary verdict.
+1. **Exact count.** The daemon's ``/tokenize`` applies the model's own
+   tokenizer, so the budget question is answered directly rather than
+   inferred. This is the primary verdict. (The route this script first used,
+   ``/extras/tokenize/count``, answers HTTP 404 on llama-server.)
 2. **Differential probe.** Two variants of the chunk differing only in their
    final characters -- and identical in length -- are embedded. If the tail is
    being truncated, the vectors come back identical. This catches a truncation
@@ -33,6 +34,8 @@ n_ctx, or the embedding model:
 from __future__ import annotations
 
 import sys
+from collections.abc import Callable
+from typing import Any
 
 import requests
 
@@ -46,6 +49,26 @@ CASES: dict[str, str] = {
     "code": "def f(x):\n    return {'k': [i**2 for i in range(x)]}\n" * 200,
     "diacritics": "Ωμέγα ñoño çedilla — Straße Ünïcödé тест δοκιμή " * 200,
 }
+
+def model_token_count(
+    base_url: str, text: str, post: Callable[..., Any] = requests.post
+) -> int:
+    """Tokens the served model's own tokenizer makes of `text`.
+
+    llama-server's ``POST /tokenize`` takes ``{"content": ...}`` and returns
+    ``{"tokens": [...]}`` (llama.cpp tools/server/README.md). ``add_special`` is
+    on because the embeddings path adds the model's BOS/EOS tokens, and the
+    budget question is about what the model is sent.
+    """
+    response = post(
+        f"{base_url}/tokenize", json={"content": text, "add_special": True}, timeout=60
+    )
+    response.raise_for_status()
+    body = response.json()
+    if "tokens" not in body:
+        raise ValueError(f"/tokenize answered without a 'tokens' field: {sorted(body)}")
+    return len(body["tokens"])
+
 
 #: Equal-length tails swapped in for the differential probe. Same length so the
 #: two variants are byte-for-byte the same size as each other and as the chunk:
@@ -78,11 +101,7 @@ def main() -> int:
         return format_document_text_for_model(text, config.llama_cpp.model_path)
 
     def model_tokens(text: str) -> int:
-        response = requests.post(
-            f"{base_url}/extras/tokenize/count", json={"input": text}, timeout=60
-        )
-        response.raise_for_status()
-        return int(response.json()["count"])
+        return model_token_count(base_url, text)
 
     def embed(text: str) -> list[float]:
         response = requests.post(
