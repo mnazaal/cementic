@@ -258,6 +258,96 @@ class TestPolicyRanking:
         assert harness.policy_ranking(rec, "vector_only", 10) == ["a.pdf", "b.pdf"]
 
 
+class TestLeadTiebreak:
+    """A5: exact score ties broken by the leading arm's rank, not by arm order."""
+
+    VECTOR = ["v1", "v2", "v3"]
+    LEXICAL = ["l1", "l2", "l3"]
+
+    def test_shipped_fusion_hands_the_tie_to_the_vector_arm(self) -> None:
+        # The behaviour the new policy exists to differ from.
+        shipped = harness.fused_ranking(self.VECTOR, self.LEXICAL, "lexical", 10)
+        assert shipped == ["l1", "v1", "v2", "l2", "v3", "l3"]
+
+    def test_lexical_lead_keeps_lexical_rank_two_at_position_three(self) -> None:
+        tied = harness.lead_tiebreak_ranking(self.VECTOR, self.LEXICAL, "lexical", 10)
+        assert tied == ["l1", "v1", "l2", "v2", "l3", "v3"]
+
+    def test_the_policy_row_reaches_it_through_policy_ranking(self) -> None:
+        rec = record(self.VECTOR, self.LEXICAL, shipped_lead="lexical")
+        assert harness.policy_ranking(rec, "shipped_lead_tiebreak", 10)[2] == "l2"
+        assert harness.policy_ranking(rec, "lexical_lead_tiebreak", 10)[2] == "l2"
+        assert harness.policy_ranking(rec, "vector_lead_tiebreak", 10)[2] == "v2"
+
+    def test_identical_to_shipped_when_the_lead_is_vector(self) -> None:
+        rec = record(self.VECTOR, self.LEXICAL, shipped_lead="vector")
+        assert harness.policy_ranking(rec, "shipped_lead_tiebreak", 10) == (
+            harness.policy_ranking(rec, "shipped", 10)
+        )
+        assert harness.policy_ranking(rec, "vector_lead_tiebreak", 10) == (
+            harness.policy_ranking(rec, "vector", 10)
+        )
+
+    def test_identical_to_shipped_when_no_scores_tie(self) -> None:
+        # a: 1/61 + 1/62; c: 1/63 + 1/61; b: 1/62 -- no two share a score.
+        rec = record(["a", "b", "c"], ["c", "a"], shipped_lead="lexical")
+        assert harness.policy_ranking(rec, "shipped_lead_tiebreak", 10) == (
+            harness.policy_ranking(rec, "shipped", 10)
+        )
+
+    def test_an_empty_arm_collapses_like_the_fused_path(self) -> None:
+        assert harness.lead_tiebreak_ranking(["a", "a", "b"], [], "lexical", 10) == ["a", "b"]
+
+    def test_it_cuts_to_depth(self) -> None:
+        assert len(harness.lead_tiebreak_ranking(self.VECTOR, self.LEXICAL, "lexical", 3)) == 3
+
+    def test_existing_policies_are_unchanged(self) -> None:
+        rec = record(self.VECTOR, self.LEXICAL, shipped_lead="lexical")
+        assert harness.policy_ranking(rec, "shipped", 10) == harness.fused_ranking(
+            self.VECTOR, self.LEXICAL, "lexical", 10
+        )
+        assert harness.policy_ranking(rec, "none", 10) == harness.fused_ranking(
+            self.VECTOR, self.LEXICAL, None, 10
+        )
+        assert harness.POLICIES[:7] == (
+            "shipped", "none", "vector", "lexical", "vector_only", "lexical_only", "oracle"
+        )
+
+
+class TestTiebreakComparison:
+    def test_pairs_each_tiebreak_policy_with_its_untied_counterpart(self) -> None:
+        # shipped: l1, v1, v2, g.  tie-break: l1, v1, g, v2 -- gold 4 -> 3.
+        rec = record(
+            ["v1", "v2"], ["l1", "g"], gold="g", shipped_lead="lexical", kind="rare-token"
+        )
+        out = harness.tiebreak_comparison([rec], 10)["rare-token"]
+        assert out["shipped_lead_tiebreak"][0] == "shipped"
+        assert out["lexical_lead_tiebreak"][0] == "lexical"
+        assert out["vector_lead_tiebreak"][0] == "vector"
+        assert out["shipped_lead_tiebreak"][2][:2] == (1, 0)  # any rank
+        assert out["shipped_lead_tiebreak"][1][:2] == (0, 0)  # recall@1 never moves
+        assert out["vector_lead_tiebreak"][2][:2] == (0, 0)
+
+    def test_recall_at_one_is_structurally_unmoved(self) -> None:
+        # Both orders pin the leading arm's first document at rank 1, so the
+        # tie-break can only act below it; recall@1 therefore reads (0, 0, 1.0).
+        rec = record(["v1", "g"], ["g", "v1"], gold="g", shipped_lead="lexical", kind="x")
+        out = harness.tiebreak_comparison([rec], 10)["x"]
+        assert out["shipped_lead_tiebreak"][1] == (0, 0, 1.0)
+
+    def test_a_loss_is_counted_as_worse(self) -> None:
+        # shipped: l1, v1, g, l2.  tie-break: l1, v1, l2, g -- gold 3 -> 4.
+        rec = record(["v1", "g"], ["l1", "l2"], gold="g", shipped_lead="lexical", kind="x")
+        out = harness.tiebreak_comparison([rec], 10)["x"]
+        assert out["shipped_lead_tiebreak"][2][:2] == (0, 1)
+
+    def test_format_prints_both_readings_and_p(self) -> None:
+        rec = record(["v1", "v2"], ["l1", "g"], gold="g", shipped_lead="lexical", kind="k")
+        rows = harness.tiebreak_comparison([rec], 10)["k"]
+        text = harness.format_tiebreak_comparison("k", rows)
+        assert "shipped_lead_tiebreak" in text and "p=" in text
+
+
 class TestAblation:
     def test_every_policy_is_scored_for_every_set(self) -> None:
         rows = harness.ablation([record(["v", "g"], ["g", "v"])], 10)

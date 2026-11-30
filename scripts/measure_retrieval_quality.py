@@ -20,8 +20,9 @@ are allowed to move the query set:
               shipped rank-1 decision, and cache them outside the repo. Same
               database cost as `score`; run once per revision.
     ablate    Score rank-1 policies against that cache: shipped routing, plain
-              fusion, each arm always leading, and the per-query oracle.
-              Pure; no database, seconds.
+              fusion, each arm always leading, and the per-query oracle; plus
+              the A5 leading-arm tie-break rows and their paired comparison
+              against the untied policies. Pure; no database, seconds.
     compare-models
               Embedding models head to head on one body-text span per paper,
               each at 320- and 1300-token chunks, with the stored index as the
@@ -84,7 +85,7 @@ from cementic.embedding_text import (
     format_document_text_for_model,
     format_query_text_for_model,
 )
-from cementic.hybrid import combine, reciprocal_rank_fusion
+from cementic.hybrid import RRF_K, combine, reciprocal_rank_fusion
 from cementic.search import (
     RELAXED_TERM_SHARE,
     Searcher,
@@ -203,6 +204,19 @@ DEFAULT_ARMS_CACHE = "~/.cache/cementic-lead-arms.json"
 #:            query. Not a system: the ceiling any rank-1 routing rule over these
 #:            two arms can reach, and so the most that tuning `lead` could buy.
 #:
+#: A5 rows (2026-11-30), appended after the rows above: each fuses exactly as
+#: its untied counterpart does, except that exact score ties go to the leading
+#: arm's rank instead of the vector arm's (`combine` sorts a vector-first dict,
+#: so today a tie falls to the vector arm whoever leads).
+#:
+#:   shipped_lead_tiebreak  `shipped` routing plus the tie-break: the row the
+#:                          pre-registered A5 rule is read from.
+#:   lexical_lead_tiebreak  `lexical` plus the tie-break.
+#:   vector_lead_tiebreak   `vector` plus the tie-break; equal to `vector` by
+#:                          construction, kept as the probe's control row.
+#:
+#: `ablate` pairs each against its untied counterpart (`TIEBREAK_BASE`).
+#:
 #: The single-arm rows were added 2026-11-17: every policy was a fusion, so the
 #: project's central claim -- hybrid beats vector-only -- had no row that could
 #: test it, and `paired`/`sign_test` were never applied across the boundary.
@@ -214,7 +228,17 @@ POLICIES = (
     "vector_only",
     "lexical_only",
     "oracle",
+    "shipped_lead_tiebreak",
+    "lexical_lead_tiebreak",
+    "vector_lead_tiebreak",
 )
+
+#: Each A5 policy and the policy it differs from only in tie order.
+TIEBREAK_BASE = {
+    "shipped_lead_tiebreak": "shipped",
+    "lexical_lead_tiebreak": "lexical",
+    "vector_lead_tiebreak": "vector",
+}
 
 #: Where `compare-models` keeps its sample, per-model vectors and server logs.
 #: Outside the repo for the same reason as the arms cache, and so a run that
@@ -563,6 +587,31 @@ def fused_ranking(
     return ordering[:depth]
 
 
+def lead_tiebreak_ranking(
+    vector: list[str], lexical: list[str], lead: str, depth: int
+) -> list[str]:
+    """`fused_ranking`, but exact score ties go to the leading arm's rank (pure).
+
+    Reimplements `combine` rather than calling it, because the tie order is the
+    one thing `combine` does not expose: its `sorted` runs over a vector-first
+    dict, so a tie falls to the vector arm. Here the sort key is (-score, rank in
+    the leading arm), with documents the leading arm lacks after it; among those
+    the order is stable, as in `combine`. Rank 1 stays the leading arm's first
+    document. Mirrors `~/.cache/cementic-audit-2026-11-17/probe_a5_ties.py`.
+    """
+    if not vector or not lexical:
+        return deduplicate(vector or lexical)[:depth]
+    vector_documents, lexical_documents = deduplicate(vector), deduplicate(lexical)
+    leading = vector_documents if lead == "vector" else lexical_documents
+    lead_rank = {document: i for i, document in enumerate(leading)}
+    scores: dict[str, float] = {}
+    for ranking in (vector_documents, lexical_documents):
+        for rank, document in enumerate(ranking, start=1):
+            scores[document] = scores.get(document, 0.0) + 1.0 / (RRF_K + rank)
+    fused = sorted(scores, key=lambda d: (-scores[d], lead_rank.get(d, len(lead_rank))))
+    return deduplicate(leading[:1] + fused)[:depth]
+
+
 def gold_rank(ranking: list[str], gold: str) -> float:
     """1-based position of `gold`, or `UNRANKED` when absent (pure).
 
@@ -594,6 +643,13 @@ def policy_ranking(record: ArmRecord, policy: str, depth: int) -> list[str]:
     single_arm = {"vector_only": record.vector, "lexical_only": record.lexical}
     if policy in single_arm:
         return deduplicate(single_arm[policy])[:depth]
+    if policy in TIEBREAK_BASE:
+        lead = {
+            "shipped_lead_tiebreak": record.shipped_lead,
+            "lexical_lead_tiebreak": "lexical",
+            "vector_lead_tiebreak": "vector",
+        }[policy]
+        return lead_tiebreak_ranking(record.vector, record.lexical, lead, depth)
     leads: dict[str, str | None] = {
         "shipped": record.shipped_lead,
         "none": None,
@@ -652,6 +708,52 @@ def format_ablation(
     for policy, (r1, r10, mrr, better, worse) in rows.items():
         lines.append(
             f"  {policy:<14} {r1:>9.3f} {r10:>10.3f} {mrr:>7.3f} {better:>7} {worse:>6}"
+        )
+    return "\n".join(lines)
+
+
+Paired = tuple[int, int, float]
+
+
+def tiebreak_comparison(
+    records: list[ArmRecord], depth: int
+) -> dict[str, dict[str, tuple[str, Paired, Paired]]]:
+    """Per set, per A5 policy: (base, recall@1 paired, any-rank paired) (pure).
+
+    Each policy is paired against the policy it differs from only in tie order
+    (`TIEBREAK_BASE`), with `paired_at_1` and `paired`: (better, worse, sign-test
+    p). The ``shipped_lead_tiebreak`` entry is the pre-registered A5 reading
+    against ``shipped``. Recall@1 is structurally (0, 0, 1.0): both orders pin
+    the leading arm's first document, so the tie-break acts only below rank 1.
+    """
+    by_kind: dict[str, list[ArmRecord]] = {}
+    for record in records:
+        by_kind.setdefault(record.kind, []).append(record)
+    out: dict[str, dict[str, tuple[str, Paired, Paired]]] = {}
+    for kind, group in by_kind.items():
+        rows: dict[str, tuple[str, Paired, Paired]] = {}
+        for policy, base in TIEBREAK_BASE.items():
+            new = [int(gold_rank(policy_ranking(r, policy, depth), r.gold)) for r in group]
+            old = [int(gold_rank(policy_ranking(r, base, depth), r.gold)) for r in group]
+            rows[policy] = (base, paired_at_1(new, old), paired(new, old))
+        out[kind] = rows
+    return out
+
+
+def format_tiebreak_comparison(
+    kind: str, rows: dict[str, tuple[str, Paired, Paired]]
+) -> str:
+    """Render one set's A5 paired comparison (pure)."""
+    lines = [
+        f"\n{kind}: A5 tie-break vs its untied counterpart "
+        "(better/worse = tie-break wins/loses)",
+        f"  {'policy':<22} {'vs':<8} {'recall@1 b/w':>13} {'p':>8} "
+        f"{'any-rank b/w':>13} {'p':>8}",
+    ]
+    for policy, (base, (b1, w1, p1), (b, w, p)) in rows.items():
+        lines.append(
+            f"  {policy:<22} {base:<8} {f'{b1}/{w1}':>13} {f'p={p1:.2g}':>8} "
+            f"{f'{b}/{w}':>13} {f'p={p:.2g}':>8}"
         )
     return "\n".join(lines)
 
@@ -1377,6 +1479,8 @@ def command_ablate(args: argparse.Namespace) -> int:
     for kind, rows in ablation(records, args.depth).items():
         n = sum(1 for r in records if r.kind == kind)
         print(format_ablation(kind, rows, n, args.depth))
+    for kind, tie_rows in tiebreak_comparison(records, args.depth).items():
+        print(format_tiebreak_comparison(kind, tie_rows))
     leads = sum(1 for r in records if r.shipped_lead == "lexical")
     print(f"\nshipped routing gave rank 1 to the lexical arm for {leads}/{len(records)} queries")
     return 0
