@@ -2028,7 +2028,7 @@ def command_perturb(args: argparse.Namespace) -> int:
     idempotent -- the derived kinds are dropped and regenerated, so running it
     twice does not perturb the perturbations.
     """
-    path = Path(args.queries)
+    path = Path(args.queries).expanduser()
     payload = json.loads(path.read_text())
     queries = [Query(**q) for q in payload["queries"]]
 
@@ -2104,7 +2104,7 @@ def print_build_report(path: Path, report: dict[str, Any]) -> None:
 
 
 def command_score(args: argparse.Namespace) -> int:
-    payload = json.loads(Path(args.queries).read_text())
+    payload = json.loads(Path(args.queries).expanduser().read_text())
     queries = [Query(**q) for q in payload["queries"]]
     collection = payload["collection"]
 
@@ -2170,7 +2170,7 @@ def command_score(args: argparse.Namespace) -> int:
 
 
 def command_arms(args: argparse.Namespace) -> int:
-    payload = json.loads(Path(args.queries).read_text())
+    payload = json.loads(Path(args.queries).expanduser().read_text())
     queries = [Query(**q) for q in payload["queries"]]
     collection = payload["collection"]
 
@@ -2696,7 +2696,7 @@ def relaxed_arm(
 
 
 def command_fuzzy(args: argparse.Namespace) -> int:
-    payload = json.loads(Path(args.queries).read_text())
+    payload = json.loads(Path(args.queries).expanduser().read_text())
     kinds = args.kinds.split(",")
     queries = [Query(**q) for q in payload["queries"] if q["kind"] in kinds]
     collection = payload["collection"]
@@ -3326,7 +3326,7 @@ def format_explain(rows: list[tuple[str, dict[str, Any], dict[str, Any]]]) -> st
 
 
 def _load_queries(path: str) -> tuple[list[Query], str]:
-    payload = json.loads(Path(path).read_text())
+    payload = json.loads(Path(path).expanduser().read_text())
     return [Query(**q) for q in payload["queries"]], payload["collection"]
 
 

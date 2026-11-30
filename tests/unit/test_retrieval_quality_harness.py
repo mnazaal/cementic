@@ -1297,6 +1297,44 @@ class TestDrawQueriesHaveATotalOrder:
         assert sql.split("~ :pat")[1].strip().startswith("order by chunk_index, id limit 10")
 
 
+class TestQueryFilePathsExpandTilde:
+    """`-q` defaults to a `~/.local/...` path, which the shell does not expand in a default."""
+
+    @pytest.mark.parametrize("command", ["score", "arms", "ties", "explain", "fuzzy", "perturb"])
+    def test_every_command_that_reads_q_expands_the_tilde(
+        self, command, tmp_path, monkeypatch
+    ) -> None:
+        from types import SimpleNamespace
+
+        class ReachedError(Exception):
+            """Raised once the query file has been read."""
+
+        def stop(*_a, **_k):
+            raise ReachedError
+
+        monkeypatch.setenv("HOME", str(tmp_path))
+        (tmp_path / "q.json").write_text(
+            json.dumps({"collection": "papers", "queries": []})
+        )
+        monkeypatch.setattr(harness, "guarded_config", stop)
+        args = SimpleNamespace(
+            queries="~/q.json",
+            sample=None,
+            kinds="phrase",
+            no_trigram=True,
+            estimate_only=False,
+            ranks_out=None,
+            lexical_pool=None,
+            out=str(tmp_path / "out.json"),
+        )
+        fn = getattr(harness, f"command_{command}")
+        if command == "perturb":
+            assert fn(args) == 1  # read the file, found no phrase queries to derive from
+        else:
+            with pytest.raises(ReachedError):
+                fn(args)
+
+
 class TestBuildOverFakeDatabase:
     KINDS = "hard"
 
