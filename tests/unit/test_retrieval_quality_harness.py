@@ -755,7 +755,7 @@ class TestFuzzyReport:
 
 
 # --------------------------------------------------------------------------
-# A3: query kinds whose gold is not an exact full-text match
+# A3: the lexically unreachable kinds and the title variants
 # --------------------------------------------------------------------------
 
 
@@ -1021,6 +1021,19 @@ class TestHardKinds:
         with pytest.raises(ValueError):
             harness.check_output_path(Path("eval/queries.json"), ("typo-1word",))
         harness.check_output_path(Path("eval/queries.json"), ("rare-token", "title"))
+
+    def test_hard_kinds_split_into_unreachable_and_title_recall(self) -> None:
+        assert harness.HARD_KINDS == (
+            *harness.LEXICALLY_UNREACHABLE_KINDS,
+            *harness.TITLE_RECALL_KINDS,
+        )
+        assert set(harness.LEXICALLY_UNREACHABLE_KINDS) == {
+            "identifier-split",
+            "typo-1word",
+            "typo-2word",
+            "phrase-unmatchable",
+        }
+        assert not set(harness.TITLE_RECALL_KINDS) & set(harness.LEXICALLY_UNREACHABLE_KINDS)
 
     def test_kinds_argument_expands_hard_and_rejects_unknown(self) -> None:
         assert "typo-2word" in harness.parse_kinds("hard")

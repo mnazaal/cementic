@@ -1,8 +1,10 @@
 """`measure_retrieval_quality.py build` on a scratch database: the A3 kinds.
 
-Synthetic documents only. Each A3 kind is checked against Postgres itself, not
-against the harness's own predicate: the typed query must not be an exact
-full-text match for its gold, which is the property the kinds exist for.
+Synthetic documents only. The lexically unreachable kinds (identifier-split,
+typo-1word, typo-2word, phrase-unmatchable) are checked against Postgres itself,
+not against the harness's own predicate: the typed query must match their gold
+by neither the exact `plainto_tsquery` nor the typo fallback's relaxed tsquery.
+The title variants and paraphrases make no such claim.
 """
 
 from __future__ import annotations

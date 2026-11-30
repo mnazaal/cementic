@@ -211,18 +211,25 @@ PERTURBED_KINDS = ("phrase-reordered", "phrase-dropped", "phrase-typo")
 #: Kinds `build` drew before A3: gold is an exact full-text match by construction.
 LEGACY_KINDS = ("rare-token", "title", "phrase")
 
-#: A3 kinds, whose gold is NOT an exact full-text match of the query. `paraphrase`
-#: is never drawn here: `build` writes the titles-only input for the blind agent
-#: and `paraphrase` reads its answers back.
-HARD_KINDS = (
+#: A3 kinds whose gold the shipped lexical arm cannot return: `build` checks
+#: `lexical_arm_can_reach` is False for each, so neither the exact match nor the
+#: typo fallback's relaxed one finds the gold.
+LEXICALLY_UNREACHABLE_KINDS = (
     "identifier-split",
     "typo-1word",
     "typo-2word",
     "phrase-unmatchable",
-    "title-dropped",
-    "title-reordered",
-    "paraphrase",
 )
+
+#: A3 kinds measuring title recall under imperfect recall. Not lexically
+#: filtered: `plainto_tsquery` ignores word order, so `title-reordered` has the
+#: same lexical arm as `title`, and a title with a word dropped or a paraphrase
+#: can still match the gold. `paraphrase` is never drawn here: `build` writes
+#: the titles-only input for the blind agent and `paraphrase` reads its answers.
+TITLE_RECALL_KINDS = ("title-dropped", "title-reordered", "paraphrase")
+
+#: Every A3 kind: the lexically unreachable ones, then the title-recall ones.
+HARD_KINDS = LEXICALLY_UNREACHABLE_KINDS + TITLE_RECALL_KINDS
 BUILD_KINDS = LEGACY_KINDS + HARD_KINDS
 
 #: Default home of the A3 sets: outside the repo, which is public
@@ -602,7 +609,7 @@ def perturbed_queries(queries: list[Query]) -> list[Query]:
 
 
 # --------------------------------------------------------------------------
-# A3 pure functions: kinds whose gold is not an exact full-text match
+# A3 pure functions: the lexically unreachable kinds and the title variants
 # --------------------------------------------------------------------------
 
 #: Camel-case, acronym and separator boundaries inside one identifier. The
@@ -3380,7 +3387,10 @@ def main() -> int:
         "--kinds",
         default=",".join(LEGACY_KINDS),
         help=f"comma-separated, from {', '.join(BUILD_KINDS)}; 'hard' is title plus every "
-        "A3 kind. `paraphrase` writes the titles-only file for the blind agent",
+        f"A3 kind. Only {', '.join(LEXICALLY_UNREACHABLE_KINDS)} are checked to be "
+        "unreachable by the lexical arm; title-dropped, title-reordered and paraphrase "
+        "measure title recall and may still match lexically. `paraphrase` writes the "
+        "titles-only file for the blind agent",
     )
     build.add_argument(
         "--seed", type=int, default=SEED, help="document draw and typo seed (default: SEED)"
