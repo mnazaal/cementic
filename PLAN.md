@@ -757,6 +757,22 @@ scored per variant with `--ranks-out`; every verdict comes from ONE pooled
   typed phrases fall on either side is a property of the user's queries,
   which no constructed set measures.
 
+**A3 set as built, 2026-11-30** (recorded before it was scored).
+`~/.local/share/cementic/eval/hard-queries.json`, 480 queries, SHA-256
+`5724f927d7a90d3f215c161286e7e5bcde5d75632a5631a6b85c692a92a5e94f`, seed
+20260918. Each kind has 60: `title`, `identifier-split`, `typo-1word`,
+`typo-2word`, `phrase-unmatchable`, `title-dropped`, `title-reordered`,
+`paraphrase`.
+- `build --kinds hard`, 914 s, over 24,085 live documents.
+- Candidates tried per 60 accepted: identifier-split 1,174; typo-1word
+  3,730; typo-2word 3,054; phrase-unmatchable 5,253.
+- Before `paraphrase`, the file's SHA-256 was `dfe81222…958474`.
+- Paraphrases: a blind agent read only the titles file (60/60 accepted). The
+  answers are at `~/.cache/cementic-phase2/paraphrase-answers.json`.
+- Corpus change first: one duplicate filename blocked `build` (the
+  `.orphans/` copy of a paper also at the library root). On 2026-11-30 the
+  user moved that copy out of the library ("(a)").
+
 *Phase 3 — decisions and fixes.* Each verdict is written here, under its item,
 against its rule. Passing items get production fixes in parallel reviewed
 lanes, then a merge and a service restart. A live re-score then checks that
