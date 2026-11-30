@@ -808,18 +808,22 @@ def title_variant_queries(queries: list[Query], seed: int) -> list[Query]:
 PARAPHRASE_INSTRUCTIONS = (
     "For each item, write ONE paraphrase of the title: the words a person would "
     "type into a search box to find this paper from memory. Do not copy the title's "
-    "words where a synonym exists. Use no other source. Reply as JSON: "
-    '{"items": [{"id": "...", "paraphrase": "..."}]}.'
+    "words where a synonym exists. Use no other source. Reply as JSON, copying "
+    '"build_token" unchanged from this file: '
+    '{"build_token": "...", "items": [{"id": "...", "paraphrase": "..."}]}.'
 )
 
 
 def paraphrase_files(
     titles: list[Query],
-) -> tuple[dict[str, Any], dict[str, str]]:
-    """(titles-only input for the blind agent, id -> gold key) (pure).
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """(titles-only input for the blind agent, key file) (pure).
 
     The input carries an id and a title and nothing else: no gold, no path, no
-    paper text. The key stays out of the agent's reach and maps ids back.
+    paper text, plus a `build_token`. The key stays out of the agent's reach:
+    `{"build_token", "gold": {id: gold}}`. The token is the SHA-256 of the
+    instructions and items, so it changes whenever any title or id does, and an
+    answers file written for another build cannot be applied to this one.
     """
     items = []
     key: dict[str, str] = {}
@@ -827,26 +831,37 @@ def paraphrase_files(
         ident = f"para-{i:04d}"
         items.append({"id": ident, "title": query.query})
         key[ident] = query.gold
-    return {"instructions": PARAPHRASE_INSTRUCTIONS, "items": items}, key
+    body = {"instructions": PARAPHRASE_INSTRUCTIONS, "items": items}
+    token = hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()
+    return {"build_token": token, **body}, {"build_token": token, "gold": key}
 
 
 def paraphrase_queries(
-    key: dict[str, str], titles_payload: dict[str, Any], answers: Any
+    key_payload: dict[str, Any], titles_payload: dict[str, Any], answers: Any
 ) -> tuple[list[Query], list[str]]:
     """Read a paraphrase file back into queries keyed to their gold (pure).
 
-    `answers` is `{"items": [{"id", "paraphrase"}]}`, a bare list of those, or
-    an `{id: text}` mapping. Rejected, with a reason: an unknown id, a blank
-    paraphrase, a repeated id, and one that is the title again once case and
-    spacing are ignored (that is a copy, not a paraphrase). Ids with no answer
-    are not problems; the caller reports the count.
+    `answers` is `{"build_token": "...", "items": [{"id", "paraphrase"}]}`.
+    Raises ValueError unless the answers, the titles file and the key file all
+    carry the same `build_token`: ids are bare positions, so without the token
+    answers for another build would key every paraphrase to the wrong gold.
+    Rejected, with a reason: an unknown id, a blank paraphrase, a repeated id,
+    and one that is the title again once case and spacing are ignored (that is
+    a copy, not a paraphrase). Ids with no answer are not problems; the caller
+    reports the count.
     """
-    if isinstance(answers, dict) and "items" in answers:
-        answers = answers["items"]
-    if isinstance(answers, dict):
-        entries = [{"id": k, "paraphrase": v} for k, v in answers.items()]
-    else:
-        entries = list(answers)
+    token = key_payload.get("build_token")
+    answered = answers.get("build_token") if isinstance(answers, dict) else None
+    if not token or titles_payload.get("build_token") != token:
+        raise ValueError("the titles file and the key file are from different builds")
+    if answered != token:
+        raise ValueError(
+            "the answers file carries build_token "
+            f"{answered!r}, not this build's {token!r}: "
+            "answers written for another build would be keyed to the wrong papers"
+        )
+    key = key_payload["gold"]
+    entries = list(answers.get("items") or [])
     titles = {i["id"]: i["title"] for i in titles_payload["items"]}
 
     def norm(value: str) -> str:
@@ -1959,8 +1974,15 @@ def command_build(args: argparse.Namespace) -> int:
     # Recorded for provenance only: `score --depth` decides the depth a run
     # measures at, because one query set is scored at several.
     report = write_query_set(out, args.collection, seed, queries)
-    if "paraphrase" in kinds:
-        titles_path, key_path = paraphrase_paths(out)
+    titles_path, key_path = paraphrase_paths(out)
+    if "paraphrase" not in kinds:
+        # A rebuild without `paraphrase` leaves no titles or key from an earlier
+        # build beside the new file, where `paraphrase` would pair them with it.
+        for stale in (titles_path, key_path):
+            if stale.exists():
+                stale.unlink()
+                print(f"removed stale {stale}", flush=True)
+    else:
         titles_payload, key = paraphrase_files(titles)
         titles_path.write_text(json.dumps(titles_payload, indent=2) + "\n")
         key_path.write_text(json.dumps(key, indent=2, sort_keys=True) + "\n")
@@ -2029,10 +2051,15 @@ def command_paraphrase(args: argparse.Namespace) -> int:
     titles_payload = json.loads(titles_path.read_text())
     answers = json.loads(Path(args.answers).expanduser().read_text())
 
-    queries, problems = paraphrase_queries(key, titles_payload, answers)
+    try:
+        queries, problems = paraphrase_queries(key, titles_payload, answers)
+    except ValueError as error:
+        print(f"refusing: {error}", file=sys.stderr)
+        return 1
     for problem in problems:
         print(f"  rejected {problem}", file=sys.stderr)
-    print(f"  paraphrase: {len(queries)}/{len(key)} accepted, {len(problems)} rejected", flush=True)
+    total = len(key["gold"])
+    print(f"  paraphrase: {len(queries)}/{total} accepted, {len(problems)} rejected", flush=True)
     if not queries:
         return 1
     payload["queries"] = [q for q in payload["queries"] if q["kind"] != "paraphrase"] + [
@@ -3398,10 +3425,22 @@ def main() -> int:
     build.set_defaults(func=command_build)
 
     paraphrase = sub.add_parser(
-        "paraphrase", help="add the blind agent's paraphrases to a query file"
+        "paraphrase",
+        help="add the blind agent's paraphrases to a query file",
+        description="Add the blind agent's paraphrases to a query file, in place. "
+        "The answers file is JSON of the form "
+        '{"build_token": "<copied from the titles file>", '
+        '"items": [{"id": "para-0001", "paraphrase": "..."}]}. '
+        "The token is the SHA-256 of the titles `build` wrote; the command refuses an "
+        "answers file whose token differs from the titles and key files, because ids "
+        "are bare positions and answers from another build would key to the wrong "
+        "papers. A paraphrase that is the title again, a blank one, a repeated id and "
+        "an unknown id are rejected and counted.",
     )
     paraphrase.add_argument("-q", "--queries", default=f"{HARD_OUT_DIR}/hard-queries.json")
-    paraphrase.add_argument("--answers", required=True, help="JSON the blind agent wrote")
+    paraphrase.add_argument(
+        "--answers", required=True, help="JSON the blind agent wrote (format above)"
+    )
     paraphrase.add_argument("--titles", default=None, help="titles-only input `build` wrote")
     paraphrase.add_argument("--key", default=None, help="id -> gold key `build` wrote")
     paraphrase.set_defaults(func=command_paraphrase)

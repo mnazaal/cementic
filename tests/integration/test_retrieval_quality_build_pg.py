@@ -191,7 +191,7 @@ def test_build_emits_every_a3_kind_with_gold_that_fts_cannot_match(built, pg_eng
     titles_blob = titles_path.read_text()
     assert ".pdf" not in titles_blob and "docs" not in titles_blob
     key = json.loads(key_path.read_text())
-    assert set(key.values()) <= set(CORPUS)
+    assert set(key["gold"].values()) <= set(CORPUS)
 
     # Report: SHA-256, seed, per-kind counts.
     printed = capsys.readouterr().out
@@ -221,15 +221,18 @@ def test_paraphrase_answers_are_added_keyed_to_their_gold(built) -> None:
     ids = [i["id"] for i in json.loads(titles_path.read_text())["items"]]
     key = json.loads(key_path.read_text())
     answers = tmp_path / "answers.json"
-    answers.write_text(
-        json.dumps({"items": [{"id": ids[0], "paraphrase": "something quite different"}]})
-    )
+    item = {"id": ids[0], "paraphrase": "something quite different"}
+    answers.write_text(json.dumps({"build_token": key["build_token"], "items": [item]}))
     args = Namespace(queries=str(out), answers=str(answers), titles=None, key=None)
     assert harness.command_paraphrase(args) == 0
     payload = json.loads(out.read_text())
     added = [q for q in payload["queries"] if q["kind"] == "paraphrase"]
     assert added == [
-        {"query": "something quite different", "gold": key[ids[0]], "kind": "paraphrase"}
+        {
+            "query": "something quite different",
+            "gold": key["gold"][ids[0]],
+            "kind": "paraphrase",
+        }
     ]
 
 

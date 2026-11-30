@@ -936,12 +936,13 @@ class TestParaphraseFiles:
         blob = json.dumps(titles_payload)
         assert "2017-attention.pdf" not in blob and "pdf" not in blob
         assert [set(item) for item in titles_payload["items"]] == [{"id", "title"}] * 2
+        assert key["build_token"] == titles_payload["build_token"]
         assert {i["title"] for i in titles_payload["items"]} == {
             "attention is all you need",
             "deep residual learning for images",
         }
-        assert set(key) == {i["id"] for i in titles_payload["items"]}
-        assert set(key.values()) == {"2017-attention.pdf", "2015-resnet.pdf"}
+        assert set(key["gold"]) == {i["id"] for i in titles_payload["items"]}
+        assert set(key["gold"].values()) == {"2017-attention.pdf", "2015-resnet.pdf"}
 
     def test_ids_are_stable_and_not_derived_from_the_gold(self) -> None:
         a, _ = harness.paraphrase_files(self.titles())
@@ -953,6 +954,7 @@ class TestParaphraseFiles:
         titles_payload, key = harness.paraphrase_files(self.titles())
         ids = [i["id"] for i in titles_payload["items"]]
         answers = {
+            "build_token": key["build_token"],
             "items": [
                 {"id": ids[0], "paraphrase": "a transformer design built on self-attention"},
                 {"id": ids[1], "paraphrase": "learning image features with skip connections"},
@@ -969,22 +971,45 @@ class TestParaphraseFiles:
     def test_rejects_unknown_ids_blanks_and_copied_titles(self) -> None:
         titles_payload, key = harness.paraphrase_files(self.titles())
         ids = [i["id"] for i in titles_payload["items"]]
-        answers = [
-            {"id": ids[0], "paraphrase": "  Attention is all you need "},
-            {"id": ids[1], "paraphrase": "   "},
-            {"id": "para-9999", "paraphrase": "something else"},
-        ]
+        answers = {
+            "build_token": key["build_token"],
+            "items": [
+                {"id": ids[0], "paraphrase": "  Attention is all you need "},
+                {"id": ids[1], "paraphrase": "   "},
+                {"id": "para-9999", "paraphrase": "something else"},
+            ],
+        }
         queries, problems = harness.paraphrase_queries(key, titles_payload, answers)
         assert queries == []
         assert len(problems) == 3
 
-    def test_accepts_a_bare_id_to_text_mapping(self) -> None:
+    def test_token_changes_with_any_title(self) -> None:
+        a, _ = harness.paraphrase_files(self.titles())
+        changed = self.titles()
+        changed[1] = harness.Query("deep residual learning for video", "2015-resnet.pdf", "title")
+        b, _ = harness.paraphrase_files(changed)
+        assert a["build_token"] != b["build_token"]
+
+    def test_refuses_answers_from_another_build_or_with_no_token(self) -> None:
         titles_payload, key = harness.paraphrase_files(self.titles())
         ids = [i["id"] for i in titles_payload["items"]]
-        queries, problems = harness.paraphrase_queries(
-            key, titles_payload, {ids[0]: "self attention only networks"}
-        )
-        assert problems == [] and len(queries) == 1
+        items = [{"id": ids[0], "paraphrase": "self attention only networks"}]
+        for answers in (
+            {"build_token": "0" * 64, "items": items},
+            {"items": items},
+            {ids[0]: "self attention only networks"},
+            items,
+        ):
+            with pytest.raises(ValueError, match="build_token|different builds"):
+                harness.paraphrase_queries(key, titles_payload, answers)
+
+    def test_refuses_a_key_from_another_build_than_the_titles(self) -> None:
+        titles_payload, key = harness.paraphrase_files(self.titles())
+        _, other_key = harness.paraphrase_files(self.titles()[:1])
+        with pytest.raises(ValueError, match="different builds"):
+            harness.paraphrase_queries(
+                other_key, titles_payload, {"build_token": key["build_token"], "items": []}
+            )
 
 
 class TestHardKinds:
@@ -1268,7 +1293,7 @@ class TestBuildOverFakeDatabase:
         titles_path, key_path = harness.paraphrase_paths(out)
         blob = titles_path.read_text()
         assert ".pdf" not in blob and "docs/" not in blob
-        assert set(json.loads(key_path.read_text()).values()) <= set(FAKE_CORPUS)
+        assert set(json.loads(key_path.read_text())["gold"].values()) <= set(FAKE_CORPUS)
 
     def test_paraphrase_command_adds_the_kind_keyed_to_gold(self, tmp_path, monkeypatch) -> None:
         from types import SimpleNamespace
@@ -1276,15 +1301,47 @@ class TestBuildOverFakeDatabase:
         out = self.build(tmp_path, monkeypatch)
         titles_path, key_path = harness.paraphrase_paths(out)
         first = json.loads(titles_path.read_text())["items"][0]["id"]
-        key = json.loads(key_path.read_text())
+        key = json.loads(key_path.read_text())["gold"]
+        token = json.loads(key_path.read_text())["build_token"]
         answers = tmp_path / "answers.json"
-        answers.write_text(json.dumps({first: "a quite different wording"}))
+        item = {"id": first, "paraphrase": "a quite different wording"}
+        answers.write_text(json.dumps({"build_token": token, "items": [item]}))
         args = SimpleNamespace(queries=str(out), answers=str(answers), titles=None, key=None)
         assert harness.command_paraphrase(args) == 0
         assert harness.command_paraphrase(args) == 0  # idempotent
         added = [q for q in json.loads(out.read_text())["queries"] if q["kind"] == "paraphrase"]
         expected = {"query": "a quite different wording", "gold": key[first], "kind": "paraphrase"}
         assert added == [expected]
+
+    def test_paraphrase_command_refuses_answers_from_another_build(
+        self, tmp_path, monkeypatch, capsys
+    ) -> None:
+        from types import SimpleNamespace
+
+        out = self.build(tmp_path, monkeypatch)
+        titles_path, _key = harness.paraphrase_paths(out)
+        first = json.loads(titles_path.read_text())["items"][0]["id"]
+        before = out.read_bytes()
+        answers = tmp_path / "answers.json"
+        answers.write_text(
+            json.dumps(
+                {"build_token": "stale", "items": [{"id": first, "paraphrase": "another wording"}]}
+            )
+        )
+        args = SimpleNamespace(queries=str(out), answers=str(answers), titles=None, key=None)
+        assert harness.command_paraphrase(args) == 1
+        assert "build_token" in capsys.readouterr().err
+        assert out.read_bytes() == before
+
+    def test_a_build_without_paraphrase_removes_stale_titles_and_key(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        out = self.build(tmp_path, monkeypatch)
+        titles_path, key_path = harness.paraphrase_paths(out)
+        assert titles_path.exists() and key_path.exists()
+        self.KINDS = "title,typo-1word"
+        self.build(tmp_path, monkeypatch)
+        assert not titles_path.exists() and not key_path.exists()
 
     def test_refuses_new_kinds_into_the_control_file(self, tmp_path, monkeypatch, capsys) -> None:
         from types import SimpleNamespace
