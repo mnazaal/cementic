@@ -24,13 +24,12 @@ still to be written to `LOG.md` and to each item's verdict. They live in
 `~/.cache/cementic-phase2/` (below), outside the scratchpad.
 
 **State:**
-- `main` @ `bbeb633` = `origin/main`. Wave A Phase 1 is merged and pushed by
-  the user; the lane branches and clones are deleted.
-- `claude/wavea-phase2` @ this commit holds docs only, unmerged: the
-  pre-registration, the A3 build record and this block. The user
-  fast-forwards `main` to it when convenient.
-- The commit is made in the clone `~/.cache/cementic-phase2-docs` and
-  fetched back.
+- `main` holds Wave A Phase 1 (`bbeb633`, pushed) and the Phase 2 docs (the
+  pre-registration, the A3 build record and this block). The user
+  fast-forwarded them 2026-11-30; whether they are pushed is checked by
+  `git status -sb` (corrected 2026-11-30, the same day).
+- Doc commits are made in the clone `~/.cache/cementic-phase2-docs` on
+  `claude/wavea-phase2`, fetched back, and fast-forwarded by the user.
 - `src/` is unchanged since `e7c5cb5`. The service runs it, healthy on
   2026-11-30, and needs no restart.
 
