@@ -684,6 +684,12 @@ def corrupt_phrase(phrase: str, rng: random.Random) -> str | None:
     return None
 
 
+#: A word with hyphens only inside it: `well-known`, never `max-`. Used for the A3
+#: draws; `phrase_candidates` keeps its looser pattern so the legacy `phrase`
+#: set draws as it did.
+HYPHENATED_WORD_RE = re.compile(r"[A-Za-z]+(?:-[A-Za-z]+)*")
+
+
 def two_word_candidates(chunk: str) -> list[str]:
     """Adjacent word pairs inside one sentence, longest first (pure).
 
@@ -693,7 +699,7 @@ def two_word_candidates(chunk: str) -> list[str]:
     """
     seen: set[str] = set()
     for sentence in re.split(r"(?<=[.!?])\s+", chunk):
-        words = re.findall(r"[A-Za-z][A-Za-z-]*", sentence)
+        words = HYPHENATED_WORD_RE.findall(sentence)
         for a, b in zip(words, words[1:], strict=False):
             if not has_function_word_edge([a, b]):
                 seen.add(f"{a} {b}")
@@ -745,7 +751,7 @@ def mangled_phrase_candidates(chunk: str) -> list[tuple[str, str]]:
             words = clean.split()
             if not PHRASE_MIN_WORDS <= len(words) <= PHRASE_MAX_WORDS:
                 continue
-            if not all(re.fullmatch(r"[A-Za-z][A-Za-z-]*", w) for w in words):
+            if not all(HYPHENATED_WORD_RE.fullmatch(w) for w in words):
                 continue
             if has_function_word_edge(words):
                 continue

@@ -837,6 +837,12 @@ class TestTwoWordCandidates:
         assert "The kalman" not in pairs
         assert "converges to" not in pairs
 
+    def test_a_hyphen_stays_inside_a_word(self) -> None:
+        pairs = harness.two_word_candidates("We study max- imizing well-known results here.")
+        assert "well-known results" in pairs
+        assert not any(w.startswith("-") or w.endswith("-") for p in pairs for w in p.split())
+        assert "max- imizing" not in pairs
+
     def test_does_not_cross_sentences(self) -> None:
         pairs = harness.two_word_candidates("It ends with kalman. Filter starts here.")
         assert "kalman Filter" not in pairs
