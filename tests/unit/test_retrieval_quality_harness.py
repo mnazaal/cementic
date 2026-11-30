@@ -1382,21 +1382,21 @@ class TestBuildOverFakeDatabase:
         fake = SimpleNamespace(database=SimpleNamespace(url="fake"))
         monkeypatch.setattr(harness, "get_config", lambda: fake)
         # The read-only guard rewrites a real URL; the engine here is a
-        # stand-in, so the stub returns the fake. It records the call, so the
-        # tests still pin that build goes through the guard.
-        self.guarded = False
+        # stand-in, so the stub returns a distinct "guarded" config, and the
+        # engine refuses any other URL: build must call the guard AND use what
+        # it returns.
+        guarded = SimpleNamespace(database=SimpleNamespace(url="guarded"))
+        monkeypatch.setattr(harness, "guarded_config", lambda config=None: guarded)
 
-        def guarded_config(config: object = None) -> object:
-            self.guarded = True
-            return fake
+        def get_engine(url: str) -> FakeEngine:
+            assert url == "guarded", "build must open its connection through the read-only guard"
+            return FakeEngine()
 
-        monkeypatch.setattr(harness, "guarded_config", guarded_config)
-        monkeypatch.setattr(harness, "get_engine", lambda _url: FakeEngine())
+        monkeypatch.setattr(harness, "get_engine", get_engine)
         args = SimpleNamespace(
             collection="papers", n=2, out=str(tmp_path / out), kinds=self.KINDS, seed=seed
         )
         assert harness.command_build(args) == 0
-        assert self.guarded, "build must open its connection through the read-only guard"
         return tmp_path / out
 
     def test_every_a3_kind_is_emitted_with_the_right_gold(self, tmp_path, monkeypatch) -> None:

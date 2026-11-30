@@ -257,6 +257,61 @@ class TestRankFiles:
         }
 
 
+class TestAdoptionRule:
+    """The pre-registered rule, decided by the user 2026-11-30: any gold-rank
+    movement within the top 10, pooled over every set at p < 0.01, and no
+    single set worse at p < 0.05."""
+
+    def test_ranks_past_the_cutoff_compare_equal(self) -> None:
+        assert [harness.clip_rank(r, 10) for r in (1, 10, 11, 49, harness.UNRANKED)] == [
+            1, 10, 11, 11, 11
+        ]
+
+    def test_a_move_beyond_the_top_ten_is_not_counted(self) -> None:
+        got = harness.pair_ranks(
+            [record(0, "k", 30), record(1, "k", 12), record(2, "k", 11)],
+            [record(0, "k", 20), record(1, "k", 9), record(2, "k", "UNRANKED")],
+        )["k"]
+        assert (got["better_top10"], got["worse_top10"]) == (1, 0)
+
+    def test_pooled_win_with_no_losing_set_passes(self) -> None:
+        verdict = harness.adoption_verdict({"a": (10, 0), "b": (6, 1), "c": (0, 0)})
+        assert (verdict["better"], verdict["worse"]) == (16, 1)
+        assert verdict["p"] < 0.01 and verdict["losing_sets"] == [] and verdict["passed"]
+
+    def test_a_set_worse_at_p_005_fails_the_rule_despite_a_pooled_win(self) -> None:
+        # 40/0 pooled win, but set b is 0 better / 6 worse: p = 0.031 < 0.05.
+        verdict = harness.adoption_verdict({"a": (40, 0), "b": (0, 6)})
+        assert verdict["p"] < 0.01
+        assert verdict["losing_sets"] == ["b"] and not verdict["passed"]
+
+    def test_a_set_worse_but_not_significantly_is_not_a_loss(self) -> None:
+        verdict = harness.adoption_verdict({"a": (20, 0), "b": (0, 3)})  # b: p = 0.25
+        assert verdict["losing_sets"] == [] and verdict["passed"]
+
+    def test_no_pooled_significance_fails(self) -> None:
+        verdict = harness.adoption_verdict({"a": (3, 1)})
+        assert not verdict["passed"]
+
+    def test_a_pooled_significant_loss_fails(self) -> None:
+        verdict = harness.adoption_verdict({"a": (0, 20)})
+        assert verdict["p"] < 0.01 and not verdict["passed"]
+
+    def test_pair_prints_the_verdict(self, capsys: pytest.CaptureFixture[str]) -> None:
+        text = harness.format_pairing(
+            harness.pair_ranks([record(0, "k", 5)], [record(0, "k", 1)])
+        )
+        assert "top-10" in text and "rule: FAIL" in text
+
+    def test_ablate_reads_a5_by_the_same_rule(self) -> None:
+        rows = {
+            "a": {"shipped_lead_tiebreak": ("shipped", (0, 0, 1.0), (12, 0, 0.0005))},
+            "b": {"shipped_lead_tiebreak": ("shipped", (0, 0, 1.0), (0, 1, 1.0))},
+        }
+        verdict = harness.a5_verdict(rows)
+        assert (verdict["better"], verdict["worse"]) == (12, 1) and verdict["passed"]
+
+
 class TestExplainWarmUp:
     def test_each_query_runs_both_variants_twice_and_reports_the_second_pass(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
@@ -276,9 +331,14 @@ class TestExplainWarmUp:
             def __exit__(self, *_exc: object) -> None:
                 return None
 
-            def execute(self, statement: object, _params: object = None) -> list[tuple[str]]:
+            def execute(self, statement: object, params: object = None) -> list[tuple[str]]:
                 statements.append(str(statement))
-                return [("Execution Time: 1.0 ms",)]
+                # Cold pass 1.0 ms, warm pass 2.0 ms: the report must show the second.
+                key = (str(statement), repr(params))
+                seen[key] = seen.get(key, 0) + 1
+                return [(f"Execution Time: {seen[key]}.0 ms",)]
+
+        seen: dict[tuple[str, str], int] = {}
 
         config = SimpleNamespace(
             database=SimpleNamespace(url="x"), search=SimpleNamespace(lexical_candidate_pool=9)
@@ -310,7 +370,9 @@ class TestExplainWarmUp:
         assert harness.command_explain(args) == 0
         explains = [s for s in statements if s.startswith("EXPLAIN (ANALYZE, BUFFERS)")]
         assert len(explains) == 2 * 2 * 2  # queries x passes x variants
-        assert capsys.readouterr().out.count("\nk ") == 2  # one reported row per query
+        out = capsys.readouterr().out
+        assert out.count("\nk ") == 2  # one reported row per query
+        assert "2.0 ms" in out and "1.0 ms" not in out  # the warm pass is the one reported
 
 
 class TestComparableRankFiles:

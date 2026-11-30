@@ -1983,7 +1983,8 @@ def command_build(args: argparse.Namespace) -> int:
         if not args.out and out.exists() and not is_control_build(kinds, args.seed, **draw):
             raise ValueError(
                 f"{out} already exists and holds a built set; pass -o {out} to replace "
-                "it, or -o another path"
+                "it (which also replaces its paraphrase titles and key, or removes them "
+                "when --kinds has no paraphrase), or -o another path"
             )
     except ValueError as error:
         print(str(error), file=sys.stderr)
@@ -2271,8 +2272,13 @@ def command_ablate(args: argparse.Namespace) -> int:
     for kind, rows in ablation(records, args.depth).items():
         n = sum(1 for r in records if r.kind == kind)
         print(format_ablation(kind, rows, n, args.depth))
-    for kind, tie_rows in tiebreak_comparison(records, args.depth).items():
+    tie_rows_by_kind = tiebreak_comparison(records, args.depth)
+    for kind, tie_rows in tie_rows_by_kind.items():
         print(format_tiebreak_comparison(kind, tie_rows))
+    if args.depth == RULE_CUTOFF:
+        print(f"\nA5 {format_verdict(a5_verdict(tie_rows_by_kind))}")
+    else:
+        print(f"\nA5 rule not read: it is defined at depth {RULE_CUTOFF}, not {args.depth}")
     leads = sum(1 for r in records if r.shipped_lead == "lexical")
     print(f"\nshipped routing gave rank 1 to the lexical arm for {leads}/{len(records)} queries")
     return 0
@@ -2957,8 +2963,58 @@ def command_riders(args: argparse.Namespace) -> int:
 #: still `SET` it back; this stops accidents, not a script that tries.
 READ_ONLY_OPTION = "-c default_transaction_read_only=on"
 
-#: Pre-registered adoption threshold for a variant (PLAN.md, Wave A plan).
+#: Pre-registered adoption rule for a ranking variant (A5, C7, D10), decided
+#: by the user 2026-11-30 (PLAN.md decision log): a query is better or worse
+#: when its gold rank moves at all within the top `RULE_CUTOFF`; the variant is
+#: adopted when, pooled over every query set, better > worse at p < `ADOPT_P`,
+#: and no single set has worse > better at p < `LOSS_P`.
 ADOPT_P = 0.01
+LOSS_P = 0.05
+RULE_CUTOFF = 10
+
+
+def clip_rank(rank: int, cutoff: int = RULE_CUTOFF) -> int:
+    """A rank past `cutoff` (or `UNRANKED`) as ``cutoff + 1`` (pure).
+
+    So 30 -> 20 is no movement under the rule, while 11 -> 9 is.
+    """
+    return rank if rank <= cutoff else cutoff + 1
+
+
+def adoption_verdict(per_set: dict[str, tuple[int, int]]) -> dict[str, Any]:
+    """The pre-registered rule over per-set (better, worse) counts (pure)."""
+    better = sum(b for b, _ in per_set.values())
+    worse = sum(w for _, w in per_set.values())
+    p = sign_test(better, worse)
+    losing = [s for s, (b, w) in per_set.items() if w > b and sign_test(b, w) < LOSS_P]
+    return {
+        "better": better,
+        "worse": worse,
+        "p": p,
+        "losing_sets": losing,
+        "passed": better > worse and p < ADOPT_P and not losing,
+    }
+
+
+def format_verdict(verdict: dict[str, Any]) -> str:
+    """One line stating the rule's reading (pure)."""
+    losing = ", ".join(verdict["losing_sets"]) or "none"
+    return (
+        f"rule: {'PASS' if verdict['passed'] else 'FAIL'} -- pooled top-{RULE_CUTOFF} "
+        f"better {verdict['better']} / worse {verdict['worse']}, p {verdict['p']:.2g} "
+        f"(needs better > worse at p < {ADOPT_P}); sets worse at p < {LOSS_P}: {losing}"
+    )
+
+
+def a5_verdict(rows: dict[str, dict[str, tuple[str, Paired, Paired]]]) -> dict[str, Any]:
+    """A5's reading: `shipped_lead_tiebreak` vs `shipped`, any-rank, every set (pure).
+
+    `ablate` ranks to its depth, and a gold past it is `UNRANKED` on both
+    sides, so at depth `RULE_CUTOFF` any-rank movement is the rule's metric.
+    """
+    return adoption_verdict(
+        {kind: policies["shipped_lead_tiebreak"][2][:2] for kind, policies in rows.items()}
+    )
 
 #: The JSON spelling of `UNRANKED` in a per-query ranks file.
 UNRANKED_LABEL = "UNRANKED"
@@ -3201,6 +3257,7 @@ def pair_ranks(
         v = [decode_rank(var[i]["rank"]) for i in ids]
         better, worse, p = paired(v, b)
         better1, worse1, p1 = paired_at_1(v, b)
+        better10, worse10, p10 = paired([clip_rank(r) for r in v], [clip_rank(r) for r in b])
         result[kind] = {
             "n": len(ids),
             "better": better,
@@ -3209,24 +3266,39 @@ def pair_ranks(
             "better_at_1": better1,
             "worse_at_1": worse1,
             "p_at_1": p1,
+            "better_top10": better10,
+            "worse_top10": worse10,
+            "p_top10": p10,
         }
     return result
 
 
 def format_pairing(pairing: dict[str, dict[str, Any]]) -> str:
-    """The per-kind paired table; `*` marks p below the adoption threshold (pure)."""
+    """The per-kind paired table and the rule's verdict (pure).
+
+    The `top-10` columns are the rule's metric; any-rank and recall@1 are shown
+    for reading, and `*` marks p < `ADOPT_P` on any column.
+    """
     lines = [
-        f"variant vs baseline, two-sided sign test, adopt only at p < {ADOPT_P}",
-        f"{'kind':<22} {'n':>5} {'better':>7} {'worse':>6} {'p':>8}"
-        f" {'b@1':>5} {'w@1':>5} {'p@1':>8}",
+        "variant vs baseline, two-sided sign test per kind",
+        f"{'kind':<22} {'n':>5} {'b top-10':>9} {'w':>4} {'p':>8} "
+        f"{'b any':>6} {'w':>4} {'p':>8} {'b@1':>5} {'w@1':>5} {'p@1':>8}",
     ]
+
+    def star(p: float) -> str:
+        return "*" if p < ADOPT_P else " "
+
     for kind, r in pairing.items():
         lines.append(
-            f"{kind:<22} {r['n']:>5} {r['better']:>7} {r['worse']:>6} {r['p']:>8.4f}"
-            f"{'*' if r['p'] < ADOPT_P else ' '}"
-            f"{r['better_at_1']:>5} {r['worse_at_1']:>5} {r['p_at_1']:>8.4f}"
-            f"{'*' if r['p_at_1'] < ADOPT_P else ' '}"
+            f"{kind:<22} {r['n']:>5} {r['better_top10']:>9} {r['worse_top10']:>4} "
+            f"{r['p_top10']:>8.4f}{star(r['p_top10'])}"
+            f"{r['better']:>6} {r['worse']:>4} {r['p']:>8.4f}{star(r['p'])}"
+            f"{r['better_at_1']:>5} {r['worse_at_1']:>5} {r['p_at_1']:>8.4f}{star(r['p_at_1'])}"
         )
+    verdict = adoption_verdict(
+        {kind: (r["better_top10"], r["worse_top10"]) for kind, r in pairing.items()}
+    )
+    lines.append(format_verdict(verdict))
     return "\n".join(lines)
 
 
@@ -3470,8 +3542,10 @@ def main() -> int:
         "-o",
         "--out",
         default=None,
-        help="default eval/queries.json for the legacy kinds, "
-        f"{HARD_OUT_DIR}/hard-queries.json once any A3 kind is drawn",
+        help=f"default eval/queries.json for the control build only (the legacy kinds, "
+        f"default seed, -n {CONTROL_N}, -c {CONTROL_COLLECTION}); every other build "
+        f"defaults to {HARD_OUT_DIR}/hard-queries.json, and will not replace an "
+        "existing file there unless -o names it",
     )
     build.add_argument(
         "--kinds",
