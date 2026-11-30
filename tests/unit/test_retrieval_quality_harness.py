@@ -1257,6 +1257,40 @@ class TestLexicalArmCanReach:
         assert harness.build_unmatchable_set(conn, docs, 2) == []
 
 
+class RecordingConnection:
+    """Records each statement and answers with no rows."""
+
+    def __init__(self) -> None:
+        self.statements: list[str] = []
+
+    def execute(self, statement, params: dict | None = None) -> FakeResult:
+        self.statements.append(" ".join(str(statement).split()))
+        return FakeResult([])
+
+
+class TestDrawQueriesHaveATotalOrder:
+    """`chunk_index` repeats within a document that holds two revisions' chunks."""
+
+    def draws(self) -> list[str]:
+        conn = RecordingConnection()
+        docs = [(1, "/docs/a.pdf")]
+        harness.build_rare_token_set(conn, docs, 1)
+        harness.build_phrase_set(conn, docs, 1)
+        harness.document_chunks(conn, 1)
+        harness.build_unmatchable_set(conn, docs, 1)
+        return [s for s in conn.statements if "limit" in s]
+
+    def test_every_limited_draw_ends_its_order_on_the_chunk_id(self) -> None:
+        draws = self.draws()
+        assert len(draws) == 4
+        for sql in draws:
+            assert "order by chunk_index, id" in sql, sql
+
+    def test_the_unmatchable_draw_orders_its_outer_limit_too(self) -> None:
+        sql = next(s for s in self.draws() if "~ :pat" in s)
+        assert sql.split("~ :pat")[1].strip().startswith("order by chunk_index, id limit 10")
+
+
 class TestBuildOverFakeDatabase:
     KINDS = "hard"
 

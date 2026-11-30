@@ -1658,7 +1658,7 @@ def build_rare_token_set(conn: Connection, docs: list[tuple[int, str]], n: int) 
         chunks = conn.execute(
             text(
                 "select content from chunks_v2 where document_id = :d "
-                "order by chunk_index limit 8"
+                "order by chunk_index, id limit 8"
             ),
             {"d": doc_id},
         ).fetchall()
@@ -1707,7 +1707,7 @@ def build_phrase_set(conn: Connection, docs: list[tuple[int, str]], n: int) -> l
         chunks = conn.execute(
             text(
                 "select content from chunks_v2 where document_id = :d "
-                "order by chunk_index offset 2 limit 6"
+                "order by chunk_index, id offset 2 limit 6"
             ),
             {"d": doc_id},
         ).fetchall()
@@ -1787,7 +1787,7 @@ def document_chunks(
     rows = conn.execute(
         text(
             "select content from chunks_v2 where document_id = :d "
-            "order by chunk_index offset :o limit :n"
+            "order by chunk_index, id offset :o limit :n"
         ),
         {"d": doc_id, "o": offset, "n": limit},
     ).fetchall()
@@ -1904,9 +1904,9 @@ def build_unmatchable_set(conn: Connection, docs: list[tuple[int, str]], n: int)
         rows = conn.execute(
             text(
                 "select content from ("
-                "  select content from chunks_v2 where document_id = :d "
-                "  order by chunk_index offset 2 limit :scan"
-                ") c where content ~ :pat limit 10"
+                "  select content, chunk_index, id from chunks_v2 where document_id = :d "
+                "  order by chunk_index, id offset 2 limit :scan"
+                ") c where content ~ :pat order by chunk_index, id limit 10"
             ),
             {"d": doc_id, "scan": MANGLE_SCAN_CHUNKS, "pat": MANGLE_SQL_RE},
         ).fetchall()
