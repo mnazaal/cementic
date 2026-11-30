@@ -3,7 +3,6 @@
 import pytest
 
 from cementic.hybrid import (
-    RRF_K,
     combine,
     deduplicate,
     looks_like_identifier,
@@ -43,12 +42,20 @@ class TestReciprocalRankFusion:
         fused = reciprocal_rank_fusion(vector_only, lexical_only)
 
         assert set(fused) == {"v", "l"}
-        # Recomputing the score rather than asserting on order, which is
-        # exactly what must not be relied on.
-        assert 1.0 / (RRF_K + 1) == 1.0 / (RRF_K + 1)
 
     def test_no_rankings_is_empty(self):
         assert reciprocal_rank_fusion() == []
+
+    def test_exact_ties_fall_to_the_first_ranking_given(self):
+        """Characterization, not a promise: today's tie order (PLAN.md A5).
+
+        `reciprocal_rank_fusion` docstring says ties are left to the caller, but
+        the sort runs over a dict filled in argument order, so an exact tie goes
+        to the ranking passed first. A5's verdict either keeps this (fix the
+        docstring) or changes it (fix the code); this test then changes with it.
+        """
+        assert reciprocal_rank_fusion(["v"], ["l"]) == ["v", "l"]
+        assert reciprocal_rank_fusion(["l"], ["v"]) == ["l", "v"]
 
 
 class TestLooksLikeIdentifier:
@@ -72,6 +79,25 @@ class TestCombine:
 
     def test_lexical_lead_takes_the_top_slot(self):
         assert combine(self.VECTOR, self.LEXICAL, lead="lexical")[0] == "l1"
+
+    def test_exact_ties_go_to_the_vector_arm_whoever_leads(self):
+        """Characterization of today's `combine` (PLAN.md A5), not a promise.
+
+        Below the pinned first slot, documents at the same rank in the two arms
+        tie exactly on 1/(k+rank). `combine` passes the vector ranking first, so
+        the vector document wins every tie even when the lexical arm leads:
+        lexical rank 2 sits at position 4, not 3. The docstring says ties are
+        left to the caller; A5's verdict will either keep this behaviour (fix
+        the docstring) or change it (fix the code).
+        """
+        vector, lexical = ["v1", "v2", "v3"], ["l1", "l2", "l3"]
+
+        assert combine(vector, lexical, lead="lexical") == [
+            "l1", "v1", "v2", "l2", "v3", "l3"
+        ]
+        assert combine(vector, lexical, lead="vector") == [
+            "v1", "l1", "v2", "l2", "v3", "l3"
+        ]
 
     def test_only_the_top_slot_is_routed(self):
         """Below rank 1 the fused order stands, which is where recall@10 lives.
