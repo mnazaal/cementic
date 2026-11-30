@@ -337,11 +337,17 @@ class TestAdoptionRule:
     S, V = "shipped", "scoped-lexical"
 
     @staticmethod
-    def ranks(path: Path, *, variant: str, queries: str, rank: int) -> str:
+    def ranks(
+        path: Path, *, variant: str, queries: str, rank: int, text: str | None = None
+    ) -> str:
+        # Query text follows the query file (or `text`), as real files differ.
         path.parent.mkdir(parents=True, exist_ok=True)
+        records = [
+            {**record(i, "title", rank), "query": f"{text or queries}:{i}"} for i in range(6)
+        ]
         harness.write_rank_file(
             path, variant=variant, queries=queries, depth=50, lexical_pool=2000,
-            records=[record(i, "title", rank) for i in range(6)],
+            records=records,
         )
         return str(path)
 
@@ -380,7 +386,51 @@ class TestAdoptionRule:
             json=False,
         )
         assert harness.command_pair(args) == 1
-        assert "variant" in capsys.readouterr().err
+        assert "one verdict, one variant" in capsys.readouterr().err
+
+    def test_one_query_file_spelled_two_ways_is_refused(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        # The recorded path is as typed: c.q and ./c.q are one file, so the
+        # check reads the queries themselves, not the path.
+        from argparse import Namespace
+
+        def pair(tag: str, queries: str) -> list[str]:
+            same = {"queries": queries, "text": "c"}
+            return [
+                self.ranks(tmp_path / f"{tag}b.json", variant=self.S, rank=5, **same),
+                self.ranks(tmp_path / f"{tag}v.json", variant=self.V, rank=1, **same),
+            ]
+
+        (base, var), also = pair("1", "c.q"), pair("2", "./c.q")
+        args = Namespace(baseline=base, variant=var, also=[also], json=False)
+        assert harness.command_pair(args) == 1
+        assert "pooled twice" in capsys.readouterr().err
+
+    def test_shared_queries_between_two_files_are_counted_not_refused(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        # The control and A3 title sets can share a title; that is two sets
+        # holding one query, reported so the reader can weigh it.
+        from argparse import Namespace
+
+        def write(name: str, variant: str, ids: range, rank: int) -> str:
+            path = tmp_path / f"{name}.json"
+            records = [record(i, "title", rank) for i in ids]
+            harness.write_rank_file(
+                path, variant=variant, queries=f"{name}.q", depth=50, lexical_pool=2000,
+                records=records,
+            )
+            return str(path)
+
+        args = Namespace(
+            baseline=write("cb", self.S, range(0, 6), 5),
+            variant=write("cv", self.V, range(0, 6), 1),
+            also=[[write("hb", self.S, range(4, 10), 5), write("hv", self.V, range(4, 10), 1)]],
+            json=False,
+        )
+        assert harness.command_pair(args) == 0
+        assert "2 queries appear in more than one pooled file" in capsys.readouterr().out
 
     def test_the_same_query_file_twice_is_refused(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
@@ -397,7 +447,7 @@ class TestAdoptionRule:
         (base, var), also = pair("1"), pair("2")
         args = Namespace(baseline=base, variant=var, also=[also], json=False)
         assert harness.command_pair(args) == 1
-        assert "c.q" in capsys.readouterr().err
+        assert "pooled twice" in capsys.readouterr().err
 
     def test_pair_refuses_an_extra_pair_scored_at_another_depth(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]

@@ -332,14 +332,18 @@ class TestAblateOverSeveralCaches:
     reads several caches into one verdict, keeping each file's sets apart."""
 
     @staticmethod
-    def cache(path: Path, n: int, arm_limit: int = 50, queries: str | None = None) -> str:
+    def cache(
+        path: Path, n: int, arm_limit: int = 50, queries: str | None = None,
+        text: str | None = None,
+    ) -> str:
         # shipped: l1, v1, v2, g; tie-break: l1, v1, g, v2 -- gold 4 -> 3.
+        # Query text follows the cache's path (or `text`), as real files differ.
         rec = record(["v1", "v2"], ["l1", "g"], gold="g", shipped_lead="lexical", kind="title")
         path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
             "queries": queries or str(path) + ".q",
             "arm_limit": arm_limit,
-            "records": [asdict(rec)] * n,
+            "records": [{**asdict(rec), "query": f"{text or path}:{i}"} for i in range(n)],
         }
         path.write_text(json.dumps(payload))
         return str(path)
@@ -361,12 +365,13 @@ class TestAblateOverSeveralCaches:
     ) -> None:
         from argparse import Namespace
 
+        # Different recorded spellings, identical records: one query file.
         arms = [
-            self.cache(tmp_path / "a.json", 6, queries="same.q"),
-            self.cache(tmp_path / "b.json", 6, queries="same.q"),
+            self.cache(tmp_path / "a.json", 6, queries="same.q", text="same"),
+            self.cache(tmp_path / "b.json", 6, queries="./same.q", text="same"),
         ]
         assert harness.command_ablate(Namespace(arms=arms, depth=10)) == 1
-        assert "same.q" in capsys.readouterr().err
+        assert "pooled twice" in capsys.readouterr().err
 
     def test_two_caches_pool_into_one_a5_verdict(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]

@@ -2261,20 +2261,16 @@ def command_ablate(args: argparse.Namespace) -> int:
     # One cache per query file (`arms -q`); A5's rule pools every set, so
     # several caches are read into one verdict. With more than one, each kind
     # is labelled `<n>:<cache stem>:<kind>`, numbered by position so two
-    # same-named caches' `title` sets stay two; no query file may come twice.
+    # same-named caches' `title` sets stay two; no query set may come twice
+    # (`pooling_overlap`, by content, since recorded paths are as typed).
     caches = [Path(a).expanduser() for a in (args.arms or [DEFAULT_ARMS_CACHE])]
     records: list[ArmRecord] = []
-    seen_queries: set[str] = set()
+    contents: list[frozenset[tuple[str, ...]]] = []
     for n, cache in enumerate(caches, start=1):
         payload = json.loads(cache.read_text())
-        source = payload.get("queries")
-        if len(caches) > 1 and source in seen_queries:
-            print(
-                f"{cache}: query file {source} is already pooled; it would count twice",
-                file=sys.stderr,
-            )
-            return 1
-        seen_queries.add(source)
+        contents.append(
+            frozenset((r["query"], r["gold"], r["kind"]) for r in payload["records"])
+        )
         # The cached lists are exactly what `search` fuses only at a depth
         # whose per-arm fetch limit is the one they were fetched at.
         if arm_fetch_limit(args.depth) != payload["arm_limit"]:
@@ -2289,6 +2285,13 @@ def command_ablate(args: argparse.Namespace) -> int:
             if len(caches) > 1:
                 record = replace(record, kind=f"{n}:{cache.stem}:{record.kind}")
             records.append(record)
+    try:
+        shared = pooling_overlap(contents)
+    except ValueError as error:
+        print(str(error), file=sys.stderr)
+        return 1
+    if format_overlap(shared):
+        print(format_overlap(shared))
     for kind, rows in ablation(records, args.depth).items():
         n = sum(1 for r in records if r.kind == kind)
         print(format_ablation(kind, rows, n, args.depth))
@@ -3230,6 +3233,38 @@ def load_rank_settings(path: Path) -> dict[str, Any]:
     return {key: payload.get(key) for key in ("variant", "queries", "depth", "lexical_pool")}
 
 
+def pooling_overlap(files: list[frozenset[tuple[str, ...]]]) -> int:
+    """Refuse a query set pooled twice; count queries shared across files (pure).
+
+    Each entry is one pooled file's queries. Compared by content, since the
+    recorded path is as typed (`c.q` and `./c.q` are one file). Two identical
+    sets raise; a partial overlap -- the control and A3 title sets can share a
+    title -- is legitimate and returned, so the reader can weigh it.
+    """
+    for i, current in enumerate(files):
+        for j in range(i):
+            if current == files[j]:
+                raise ValueError(
+                    f"pooled files {j + 1} and {i + 1} hold the same queries: one query "
+                    "file pooled twice, which would count its queries twice"
+                )
+    seen: dict[tuple[str, ...], int] = {}
+    for current in files:
+        for query in current:
+            seen[query] = seen.get(query, 0) + 1
+    return sum(1 for count in seen.values() if count > 1)
+
+
+def format_overlap(shared: int) -> str:
+    """The shared-queries note, empty when there are none (pure)."""
+    if not shared:
+        return ""
+    return (
+        f"note: {shared} queries appear in more than one pooled file; each counts once "
+        "per file in the pooled verdict"
+    )
+
+
 def check_comparable(baseline: dict[str, Any], variant: dict[str, Any]) -> None:
     """Refuse to pair ranks scored under different settings (pure).
 
@@ -3557,7 +3592,6 @@ def command_pair(args: argparse.Namespace) -> int:
     try:
         first = load_rank_settings(paths[0][0])
         first_var = load_rank_settings(paths[0][1])
-        seen_queries: set[str] = set()
         for base, var in paths:
             settings_b, settings_v = load_rank_settings(base), load_rank_settings(var)
             check_comparable(first, settings_b)
@@ -3571,12 +3605,9 @@ def command_pair(args: argparse.Namespace) -> int:
                     f"{settings_v['variant']!r}; the first pair compares "
                     f"{first['variant']!r} with {first_var['variant']!r}: one verdict, one variant"
                 )
-            if settings_b["queries"] in seen_queries:
-                raise ValueError(
-                    f"query file {settings_b['queries']} is pooled twice, which would "
-                    "count its queries twice"
-                )
-            seen_queries.add(settings_b["queries"])
+        shared = pooling_overlap(
+            [frozenset((r["query"], r["kind"]) for r in load_rank_file(b)) for b, _ in paths]
+        )
     except ValueError as error:
         print(str(error), file=sys.stderr)
         return 1
@@ -3585,6 +3616,8 @@ def command_pair(args: argparse.Namespace) -> int:
         for kind, row in pair_ranks(load_rank_file(base), load_rank_file(var)).items():
             pairing[f"{n}:{base.stem}:{kind}" if len(paths) > 1 else kind] = row
     print(format_pairing(pairing))
+    if format_overlap(shared):
+        print(format_overlap(shared))
     if args.json:
         verdict = adoption_verdict(
             {kind: (r["better_top10"], r["worse_top10"]) for kind, r in pairing.items()}
