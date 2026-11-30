@@ -6,8 +6,8 @@
 **Entry point:** **Wave A plan, 2026-11-26** (under "Wave A" in the
 execution order). *Corrected 2026-11-30, this session moved it on:* Phase 1
 is built on `claude/wavea-integration` (item 4 done, the rider FAIL stands).
-Next: the user fast-forwards `main` to it, the open A5 metric question under
-"Phase 1 built" is decided, then Phase 2.
+The adoption rule's metric was decided the same day (decision log). Next: the
+user fast-forwards `main` to it, then Phase 2.
 
 **State:** `main` @ `a73fa70`, the same as `origin/main`. Every audit repair,
 the two post-deploy fixes and the docs are merged and pushed. No unmerged
@@ -341,6 +341,26 @@ itself, under a sandbox exclusion, rather than handing the user each run.
   writes. `fuzzy`, which needs `CREATE EXTENSION pg_trgm`, therefore refuses
   to run, and a trigram index needs its own user approval.
 
+### 2026-11-30 — the Wave A adoption rule's metric
+
+The rule "beat shipped by a paired sign test at p < 0.01 on the target set and
+do not lose on the others" named no metric, and A5's tie-break cannot move
+rank 1. The user chose both recommended options (2026-11-30, structured
+question):
+- **Metric: "Any-rank top 10".** A query is better or worse when its gold rank
+  moves at all within the top 10; ranks past 10 compare equal. *Rejected:*
+  recall@1 for C7/D10 with any-rank for A5 (two metrics in one rule);
+  recall@10 hit/miss (too few discordant pairs to reach p < 0.01).
+- **Pass rule: "Pooled win, no set loses".** Pooled over every query set,
+  better > worse at p < 0.01, and no single set worse > better at p < 0.05.
+  *Rejected:* the A3 sets only (small n); a target set per item (judged
+  after the 2026-11-24 A5 data had been seen).
+- Applies to A5, C7 and D10. `pair` and `ablate` print the verdict line.
+- **Caveat, for whoever reads the verdicts:** the rule was set after the
+  2026-11-24 A5 probe had been seen. On that stale, pre-fallback arms cache,
+  `ablate` already reads A5 PASS, 18/0 entirely from the rare-token set, which
+  is answerable by construction. Only the Phase 2 reading on fresh arms counts.
+
 ## Design principles
 
 - **Functional core, imperative shell.** Pure functions (extraction, chunking,
@@ -655,11 +675,10 @@ The pre-registered rules land in the same merge, before any data: A4's typo
 fallback, A5's tie order, and C7 and D10 are each adopted only if they beat
 the shipped path by a paired sign test at p < 0.01 on their target set and do
 not lose on the other sets.
-**Open, 2026-11-30: the rule names no metric, and A5 cannot pass on recall@1.**
-A leading-arm tie-break never moves rank 1, since both orders pin the leading
-arm's first document there; `ablate` prints its recall@1 pairing as 0/0, p = 1,
-by construction. The metric, the target sets and what "not lose" means go here
-before any Phase 2 number is read.
+**Metric settled 2026-11-30** (decision log, "the Wave A adoption rule's
+metric"): gold-rank movement within the top 10, pooled over every set at
+p < 0.01, no set worse at p < 0.05. Recall@1 could not serve: a leading-arm
+tie-break never moves rank 1.
 
 **Phase 1 built, 2026-11-30, on `claude/wavea-integration`** (three lanes,
 rebased linear, each reviewed by a fresh agent and repaired; repairs reviewed).
