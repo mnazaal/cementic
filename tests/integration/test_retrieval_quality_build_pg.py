@@ -80,12 +80,17 @@ def _gold_matches(conn, query: str, filename: str) -> bool:
 @pytest.fixture
 def built(pg_engine, pg_session, pg_config, monkeypatch, tmp_path, capsys):
     cleanup_pg_tables(pg_session)
-    for filename, chunks in CORPUS.items():
+    # The helper makes one revision per call, and a collection may hold only
+    # one active revision (uq_pipeline_revisions_one_active). `build` reads
+    # chunks_v2 and source_documents by collection, not by revision, so the
+    # other documents' revisions can be superseded without hiding them.
+    for i, (filename, chunks) in enumerate(CORPUS.items()):
         seed_active_vector_collection(
             pg_session,
             collection="papers",
             source_path=f"/docs/{filename}",
             chunks=[(c, VEC) for c in chunks],
+            status="active" if i == 0 else "superseded",
         )
     pg_session.commit()
     monkeypatch.setattr(harness, "get_config", lambda: pg_config)
