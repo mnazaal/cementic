@@ -1149,9 +1149,11 @@ class TestBuildOverFakeDatabase:
     def build(self, tmp_path, monkeypatch, seed: int = 11, out: str = "hard.json"):
         from types import SimpleNamespace
 
-        monkeypatch.setattr(
-            harness, "get_config", lambda: SimpleNamespace(database=SimpleNamespace(url="fake"))
-        )
+        fake = SimpleNamespace(database=SimpleNamespace(url="fake"))
+        monkeypatch.setattr(harness, "get_config", lambda: fake)
+        # The read-only guard rewrites a real URL; the engine here is a
+        # stand-in, so there is nothing to guard. The guard has its own tests.
+        monkeypatch.setattr(harness, "guarded_config", lambda config=None: fake)
         monkeypatch.setattr(harness, "get_engine", lambda _url: FakeEngine())
         args = SimpleNamespace(
             collection="papers", n=2, out=str(tmp_path / out), kinds=self.KINDS, seed=seed
