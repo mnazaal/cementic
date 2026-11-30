@@ -34,6 +34,9 @@ sys.modules[_spec.name] = harness
 _spec.loader.exec_module(harness)
 
 
+_ROOT_DIR = _PATH.parents[1]
+
+
 def rng() -> random.Random:
     return random.Random(0)
 
@@ -1037,15 +1040,40 @@ class TestHardKinds:
         }
         assert [harness.Query(**q).kind for q in payload["queries"]] == list(harness.HARD_KINDS)
 
-    def test_default_output_is_outside_the_repo_and_never_the_control(self) -> None:
-        path = harness.default_output(("identifier-split",))
-        assert "/.local/share/cementic/eval/" in str(path)
-        assert harness.default_output(("rare-token", "title", "phrase")) == Path(
-            "eval/queries.json"
+    def test_default_output_is_outside_the_repo_unless_it_is_the_control_build(self) -> None:
+        assert "/.local/share/cementic/eval/" in str(harness.default_output(("identifier-split",)))
+        assert harness.default_output(harness.LEGACY_KINDS) == Path("eval/queries.json")
+        for kinds, seed in ((("title",), harness.SEED), (harness.LEGACY_KINDS, 7)):
+            assert "/.local/share/cementic/eval/" in str(harness.default_output(kinds, seed))
+
+    def test_the_control_file_is_written_only_by_the_control_build(self) -> None:
+        control = _ROOT_DIR / "eval" / "queries.json"
+        harness.check_output_path(control, harness.LEGACY_KINDS, harness.SEED)
+        harness.check_output_path(control, ("title", "phrase", "rare-token"), harness.SEED)
+        for kinds, seed in (
+            (("typo-1word",), harness.SEED),
+            (("title",), harness.SEED),  # a subset of the legacy kinds
+            (harness.LEGACY_KINDS, 7),  # the default seed is part of the control
+            (harness.LEGACY_KINDS + ("typo-1word",), harness.SEED),
+        ):
+            with pytest.raises(ValueError, match="control"):
+                harness.check_output_path(control, kinds, seed)
+
+    def test_any_other_path_inside_the_repo_is_refused(self) -> None:
+        for kinds in (harness.LEGACY_KINDS, harness.BUILD_KINDS):
+            for path in (
+                _ROOT_DIR / "eval" / "hard.json",
+                _ROOT_DIR / "hard.json",
+                Path("eval/hard.json").resolve(),
+            ):
+                with pytest.raises(ValueError, match="inside the repository"):
+                    harness.check_output_path(path, kinds, harness.SEED)
+
+    def test_paths_outside_the_repo_are_allowed(self, tmp_path: Path) -> None:
+        harness.check_output_path(tmp_path / "hard.json", harness.BUILD_KINDS, 7)
+        harness.check_output_path(
+            Path("~/.local/share/cementic/eval/hard-queries.json"), harness.BUILD_KINDS, 7
         )
-        with pytest.raises(ValueError):
-            harness.check_output_path(Path("eval/queries.json"), ("typo-1word",))
-        harness.check_output_path(Path("eval/queries.json"), ("rare-token", "title"))
 
     def test_hard_kinds_split_into_unreachable_and_title_recall(self) -> None:
         assert harness.HARD_KINDS == (
@@ -1343,11 +1371,23 @@ class TestBuildOverFakeDatabase:
         self.build(tmp_path, monkeypatch)
         assert not titles_path.exists() and not key_path.exists()
 
-    def test_refuses_new_kinds_into_the_control_file(self, tmp_path, monkeypatch, capsys) -> None:
+    @pytest.mark.parametrize(
+        ("out", "kinds", "seed", "message"),
+        [
+            ("eval/queries.json", "typo-1word", 1, "control"),
+            ("eval/queries.json", "title", harness.SEED, "control"),
+            ("eval/queries.json", "rare-token,title,phrase", 7, "control"),
+            ("eval/hard.json", "hard", harness.SEED, "inside the repository"),
+            ("eval/hard.json", "rare-token,title,phrase", harness.SEED, "inside the repository"),
+        ],
+    )
+    def test_build_refuses_repo_paths_before_touching_the_database(
+        self, out, kinds, seed, message, capsys
+    ) -> None:
         from types import SimpleNamespace
 
         args = SimpleNamespace(
-            collection="papers", n=2, out="eval/queries.json", kinds="typo-1word", seed=1
+            collection="papers", n=2, out=str(_ROOT_DIR / out), kinds=kinds, seed=seed
         )
         assert harness.command_build(args) == 1
-        assert "control" in capsys.readouterr().err
+        assert message in capsys.readouterr().err

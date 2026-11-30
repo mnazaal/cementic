@@ -901,29 +901,46 @@ def parse_kinds(spec: str) -> tuple[str, ...]:
     return tuple(kinds)
 
 
-def default_output(kinds: tuple[str, ...]) -> Path:
+def is_control_build(kinds: tuple[str, ...], seed: int) -> bool:
+    """Whether a build is the one that made `eval/queries.json` (pure).
+
+    Exactly the legacy kinds at the default seed. Any other kinds or seed would
+    write a different set under the control's name.
+    """
+    return set(kinds) == set(LEGACY_KINDS) and seed == SEED
+
+
+def default_output(kinds: tuple[str, ...], seed: int = SEED) -> Path:
     """Where a build writes by default (pure).
 
-    The legacy kinds keep the checked-in control path. Anything new goes outside
-    the repo (decision 2026-11-26, "Outside the repo").
+    The control build keeps the checked-in control path. Anything else goes
+    outside the repo (decision 2026-11-26, "Outside the repo").
     """
-    if all(k in LEGACY_KINDS for k in kinds):
+    if is_control_build(kinds, seed):
         return Path("eval/queries.json")
     return Path(HARD_OUT_DIR).expanduser() / "hard-queries.json"
 
 
-def check_output_path(path: Path, kinds: tuple[str, ...]) -> None:
-    """Refuse to put new kinds in the control file (pure apart from path resolution)."""
-    if all(k in LEGACY_KINDS for k in kinds):
-        return
-    controls = {
-        Path("eval/queries.json").resolve(),
-        (Path(__file__).resolve().parents[1] / "eval" / "queries.json"),
-    }
-    if path.resolve() in controls:
+def check_output_path(path: Path, kinds: tuple[str, ...], seed: int) -> None:
+    """Refuse any output inside the repository but the control file's own build (pure).
+
+    The repository is public and the A3 sets hold library titles, so nothing
+    but `eval/queries.json` may be written under it, and that only by the build
+    that made it (`is_control_build`). Raises ValueError with the reason.
+    """
+    control = Path(__file__).resolve().parents[1] / "eval" / "queries.json"
+    if path.expanduser().resolve() == control:
+        if is_control_build(kinds, seed):
+            return
         raise ValueError(
-            "eval/queries.json is the control for every historical number; "
-            "write new kinds elsewhere (default: ~/.local/share/cementic/eval/)"
+            "eval/queries.json is the control for every historical number and is only "
+            f"rebuilt by exactly the kinds {', '.join(LEGACY_KINDS)} at the default seed; "
+            "write other builds elsewhere (default: ~/.local/share/cementic/eval/)"
+        )
+    if inside_repo(path):
+        raise ValueError(
+            f"{path} is inside the repository, which is public and must not hold query "
+            "sets or paraphrase titles; write outside it (default: ~/.local/share/cementic/eval/)"
         )
 
 
@@ -1920,8 +1937,9 @@ def build_unmatchable_set(conn: Connection, docs: list[tuple[int, str]], n: int)
 def command_build(args: argparse.Namespace) -> int:
     try:
         kinds = parse_kinds(args.kinds)
-        out = Path(args.out).expanduser() if args.out else default_output(kinds).expanduser()
-        check_output_path(out, kinds)
+        out = Path(args.out) if args.out else default_output(kinds, args.seed)
+        out = out.expanduser()
+        check_output_path(out, kinds, args.seed)
     except ValueError as error:
         print(str(error), file=sys.stderr)
         return 1
