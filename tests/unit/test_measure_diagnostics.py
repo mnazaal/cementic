@@ -238,6 +238,63 @@ class TestRankFiles:
         assert loaded == records
         assert json.loads(path.read_text())["variant"] == "shipped"
 
+    def test_write_creates_the_missing_directory(self, tmp_path: Path) -> None:
+        # The default eval directory may not exist yet; a whole score run's
+        # ranks must not die on FileNotFoundError at the very end.
+        path = tmp_path / "not" / "yet" / "ranks.json"
+        harness.write_rank_file(
+            path, variant="shipped", queries="q.json", depth=50, records=[record(0, "k", 1)]
+        )
+        assert harness.load_rank_file(path) == [record(0, "k", 1)]
+
+    def test_settings_round_trip_including_the_lexical_pool(self, tmp_path: Path) -> None:
+        path = tmp_path / "ranks.json"
+        harness.write_rank_file(
+            path, variant="v", queries="q.json", depth=50, lexical_pool=2000, records=[]
+        )
+        assert harness.load_rank_settings(path) == {
+            "variant": "v", "queries": "q.json", "depth": 50, "lexical_pool": 2000
+        }
+
+
+class TestComparableRankFiles:
+    BASE = {"variant": "shipped", "queries": "q.json", "depth": 50, "lexical_pool": 2000}
+
+    def test_files_differing_only_in_variant_pair(self) -> None:
+        harness.check_comparable(self.BASE, {**self.BASE, "variant": "scoped-lexical"})
+
+    def test_a_different_depth_is_refused(self) -> None:
+        # Gold ranks 11-50 would be UNRANKED on one side only: fake wins.
+        with pytest.raises(ValueError, match="depth"):
+            harness.check_comparable(self.BASE, {**self.BASE, "depth": 10})
+
+    def test_a_different_lexical_pool_is_refused(self) -> None:
+        with pytest.raises(ValueError, match="lexical_pool"):
+            harness.check_comparable(self.BASE, {**self.BASE, "lexical_pool": 10000})
+
+    def test_a_file_without_a_recorded_pool_is_refused(self) -> None:
+        with pytest.raises(ValueError, match="lexical_pool"):
+            harness.check_comparable(self.BASE, {**self.BASE, "lexical_pool": None})
+
+    def test_pair_command_refuses_mismatched_depths_and_pairs_matching_files(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        from argparse import Namespace
+
+        def write(name: str, depth: int, rank: int) -> str:
+            path = tmp_path / name
+            harness.write_rank_file(
+                path, variant=name, queries="q.json", depth=depth, lexical_pool=2000,
+                records=[record(0, "k", rank)],
+            )
+            return str(path)
+
+        base, deep, shallow = write("base", 50, 5), write("deep", 50, 1), write("shallow", 10, 1)
+        assert harness.command_pair(Namespace(baseline=base, variant=shallow, json=False)) == 1
+        assert "depth" in capsys.readouterr().err
+        assert harness.command_pair(Namespace(baseline=base, variant=deep, json=False)) == 0
+        assert "k" in capsys.readouterr().out
+
 
 class TestTieStats:
     def test_all_distinct_ranks_have_no_ties(self) -> None:
@@ -329,10 +386,23 @@ class TestPlanFacts:
         assert facts == {
             "uses_gin": True,
             "seq_scan_on_chunks": False,
+            "seq_scans": [],
             "execution_ms": 1.25,
             "shared_hit": 30,
             "shared_read": 4,
         }
+
+    def test_names_a_seq_scan_of_the_vector_table_beside_gin_access(self) -> None:
+        # C7's cost can hide here: GIN on chunks_v2, yet the scope join walks
+        # the 2.3M-row per-profile vector table.
+        plan = PLAN_GIN[:4] + [
+            "        ->  Seq Scan on embedding_vectors_p3 v  (actual time=0.1..80 rows=9 loops=1)"
+        ] + PLAN_GIN[4:]
+        facts = harness.plan_facts(plan, index_name="ix_chunks_v2_fts")
+        assert facts["uses_gin"] is True
+        assert facts["seq_scans"] == ["embedding_vectors_p3"]
+        text = harness.format_explain([("k", facts, facts)])
+        assert "GIN+SEQ" in text
 
     def test_flags_a_sequential_scan_of_chunks(self) -> None:
         facts = harness.plan_facts(PLAN_SEQ, index_name="ix_chunks_v2_fts")

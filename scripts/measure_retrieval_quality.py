@@ -2054,6 +2054,7 @@ def command_score(args: argparse.Namespace) -> int:
             variant=args.variant,
             queries=args.queries,
             depth=args.depth,
+            lexical_pool=config.search.lexical_candidate_pool,
             records=rank_records(queries, ranks),
         )
         print(f"wrote per-query ranks to {out}")
@@ -2980,11 +2981,50 @@ def inside_repo(path: Path) -> bool:
 
 
 def write_rank_file(
-    path: Path, *, variant: str, queries: str, depth: int, records: list[dict[str, Any]]
+    path: Path,
+    *,
+    variant: str,
+    queries: str,
+    depth: int,
+    records: list[dict[str, Any]],
+    lexical_pool: int | None = None,
 ) -> None:
-    """Write per-query ranks as JSON (shell)."""
-    payload = {"variant": variant, "queries": queries, "depth": depth, "ranks": records}
+    """Write per-query ranks as JSON, creating the directory (shell)."""
+    payload = {
+        "variant": variant,
+        "queries": queries,
+        "depth": depth,
+        "lexical_pool": lexical_pool,
+        "ranks": records,
+    }
+    path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(payload, indent=1))
+
+
+#: What two ranks files must share to be paired; only the variant may differ.
+#: A depth mismatch turns gold ranks past the smaller depth into UNRANKED on
+#: one side only, which reads as wins and losses that no ranking caused.
+COMPARABLE_SETTINGS = ("depth", "lexical_pool")
+
+
+def load_rank_settings(path: Path) -> dict[str, Any]:
+    """The settings a ranks file was scored under (shell)."""
+    payload = json.loads(path.read_text())
+    return {key: payload.get(key) for key in ("variant", "queries", "depth", "lexical_pool")}
+
+
+def check_comparable(baseline: dict[str, Any], variant: dict[str, Any]) -> None:
+    """Refuse to pair ranks scored under different settings (pure).
+
+    A file with no recorded pool predates the field, so nothing says the two
+    pools agree: refused too, rather than assumed equal.
+    """
+    for key in COMPARABLE_SETTINGS:
+        if baseline.get(key) is None or baseline.get(key) != variant.get(key):
+            raise ValueError(
+                f"the ranks files differ in {key} ({baseline.get(key)!r} vs "
+                f"{variant.get(key)!r}); re-score one so only the variant differs"
+            )
 
 
 def load_rank_file(path: Path) -> list[dict[str, Any]]:
@@ -3149,9 +3189,15 @@ def plan_facts(lines: list[str], index_name: str) -> dict[str, Any]:
             fields = dict(re.findall(r"(hit|read)=(\d+)", found.group(1)))
             hit, read = int(fields.get("hit", 0)), int(fields.get("read", 0))
             break  # the top node's line covers its whole subtree
+    seq_scans = sorted(
+        {found.group(1) for line in lines if (found := re.search(r"Seq Scan on (\w+)", line))}
+    )
     return {
         "uses_gin": any("Index Scan" in line and index_name in line for line in lines),
-        "seq_scan_on_chunks": any("Seq Scan on chunks_v2" in line for line in lines),
+        "seq_scan_on_chunks": "chunks_v2" in seq_scans,
+        # Any relation, not just chunks_v2: a scoped plan can keep GIN on the
+        # chunks while the scope join walks the per-profile vector table.
+        "seq_scans": seq_scans,
         "execution_ms": time_ms,
         "shared_hit": hit,
         "shared_read": read,
@@ -3163,6 +3209,8 @@ def format_explain(rows: list[tuple[str, dict[str, Any], dict[str, Any]]]) -> st
 
     def part(facts: dict[str, Any]) -> str:
         access = "GIN" if facts["uses_gin"] else ("SEQ" if facts["seq_scan_on_chunks"] else "other")
+        if facts["uses_gin"] and facts["seq_scans"]:
+            access = "GIN+SEQ"
         ms = facts["execution_ms"]
         return (
             f"{access:<5} {f'{ms:.1f} ms' if ms is not None else '-':>10} "
@@ -3232,28 +3280,38 @@ def command_explain(args: argparse.Namespace) -> int:
                 "pool": pool,
                 "k": arm_fetch_limit(PRODUCTION_DEPTH),
             }
+            # Two passes, the first discarded: whichever variant ran first
+            # would otherwise warm the GIN and heap pages the second reads,
+            # tilting its read/hit/ms columns.
             facts = []
-            for variant in ("shipped", "scoped-lexical"):
-                sql = lexical_sql_for(variant)(profile, text_config=LEXICAL_TEXT_CONFIG)
-                plan = [r[0] for r in conn.execute(text(explain_statement(sql)), params)]
-                if args.plans:
-                    print(f"--- {query.kind} / {variant}\n" + "\n".join(plan), flush=True)
-                facts.append(plan_facts(plan, LEXICAL_INDEX_NAME))
+            for measured in (False, True):
+                for variant in ("shipped", "scoped-lexical"):
+                    sql = lexical_sql_for(variant)(profile, text_config=LEXICAL_TEXT_CONFIG)
+                    plan = [r[0] for r in conn.execute(text(explain_statement(sql)), params)]
+                    if not measured:
+                        continue
+                    if args.plans:
+                        print(f"--- {query.kind} / {variant}\n" + "\n".join(plan), flush=True)
+                    facts.append(plan_facts(plan, LEXICAL_INDEX_NAME))
             rows.append((query.kind, facts[0], facts[1]))
     print(format_explain(rows))
     print(
         "C7 anti-scope: a scoped variant that shows SEQ above has lost GIN access, and "
-        "raising the pool only postpones starvation."
+        "raising the pool only postpones starvation. GIN+SEQ keeps GIN on the chunks but "
+        "scans another table: read --plans for which."
     )
     return 0
 
 
 def command_pair(args: argparse.Namespace) -> int:
     """Pair two per-query ranks files, per kind (shell over `pair_ranks`)."""
-    pairing = pair_ranks(
-        load_rank_file(Path(args.baseline).expanduser()),
-        load_rank_file(Path(args.variant).expanduser()),
-    )
+    baseline, variant = Path(args.baseline).expanduser(), Path(args.variant).expanduser()
+    try:
+        check_comparable(load_rank_settings(baseline), load_rank_settings(variant))
+    except ValueError as error:
+        print(str(error), file=sys.stderr)
+        return 1
+    pairing = pair_ranks(load_rank_file(baseline), load_rank_file(variant))
     print(format_pairing(pairing))
     if args.json:
         print(json.dumps(pairing, indent=2, sort_keys=True))

@@ -234,3 +234,43 @@ def test_explain_statements_run_and_parse_for_both_variants(
         assert facts["execution_ms"] is not None
         assert facts["shared_hit"] is not None
     cleanup_pg_tables(pg_session)
+
+
+@pytest.mark.pg
+def test_explain_command_runs_end_to_end_with_its_warm_up_pass(
+    pg_session, pg_config, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys
+) -> None:
+    import copy
+    import json
+    from argparse import Namespace
+
+    cleanup_pg_tables(pg_session)
+    seed_active_vector_collection(
+        pg_session,
+        collection="plans",
+        source_path="/docs/plans.pdf",
+        chunks=[("zebra alpha", [1.0, 0.0, 0.0, 0.0])],
+    )
+    pg_session.commit()
+    queries = tmp_path / "q.json"
+    queries.write_text(
+        json.dumps(
+            {
+                "collection": "plans",
+                "queries": [
+                    {"query": "zebra", "gold": "plans.pdf", "kind": "rare-token"},
+                    {"query": "alpha zebra", "gold": "plans.pdf", "kind": "phrase"},
+                ],
+            }
+        )
+    )
+    # guarded_config mutates the config it is given; keep the fixture clean.
+    monkeypatch.setattr(harness, "get_config", lambda: copy.deepcopy(pg_config))
+    args = Namespace(queries=str(queries), sample=3, pool=None, plans=True)
+    assert harness.command_explain(args) == 0
+    out = capsys.readouterr().out
+    # --plans prints only the measured pass: one plan per variant per query.
+    assert out.count("--- rare-token / shipped") == 1
+    assert out.count("--- phrase / scoped-lexical") == 1
+    assert "C7 anti-scope" in out
+    cleanup_pg_tables(pg_session)
