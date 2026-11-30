@@ -688,8 +688,12 @@ What Phase 2 needs to know:
   see `score` as search traffic.
 - `score --variant shipped|scoped-lexical|lexical-tiebreak --ranks-out <file>`
   writes per-query ranks outside the repo; `pair <base> <variant>` runs the
-  sign tests per kind, and refuses files scored at a different `--depth` or
-  lexical pool. `ties` and `explain` are D10's and C7's diagnostics; `explain`
+  sign tests per kind and prints the rule's verdict, and refuses files scored
+  at a different `--depth` or lexical pool, or below depth 10. The rule pools
+  every query set, and Phase 2 scores two files (`eval/queries.json` and the
+  A3 set), so the verdict is read from ONE call:
+  `pair <control base> <control var> --also <A3 base> <A3 var>`. Likewise A5:
+  `ablate -a <control arms> -a <A3 arms>`, at the default depth 10. `ties` and `explain` are D10's and C7's diagnostics; `explain`
   output embeds query text, so redact it before quoting here.
 - `build --kinds hard` emits `identifier-split`, `typo-1word`, `typo-2word`
   and `phrase-unmatchable`, whose gold the shipped lexical arm cannot return
