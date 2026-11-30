@@ -699,15 +699,16 @@ def ablation(
 def format_ablation(
     kind: str, rows: dict[str, tuple[float, float, float, int, int]], n: int, depth: int
 ) -> str:
-    """Render one set's ablation (pure)."""
+    """Render one set's ablation (pure). `better`/`worse` are against `shipped`."""
+    width = max([14, *map(len, rows)])
     lines = [
         f"\n{kind}  (n={n}, depth={depth})",
-        f"  {'policy':<14} {'recall@1':>9} {'recall@10':>10} {'MRR':>7} "
+        f"  {'policy':<{width}} {'recall@1':>9} {'recall@10':>10} {'MRR':>7} "
         f"{'better':>7} {'worse':>6}",
     ]
     for policy, (r1, r10, mrr, better, worse) in rows.items():
         lines.append(
-            f"  {policy:<14} {r1:>9.3f} {r10:>10.3f} {mrr:>7.3f} {better:>7} {worse:>6}"
+            f"  {policy:<{width}} {r1:>9.3f} {r10:>10.3f} {mrr:>7.3f} {better:>7} {worse:>6}"
         )
     return "\n".join(lines)
 

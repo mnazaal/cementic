@@ -273,6 +273,16 @@ class TestLeadTiebreak:
         tied = harness.lead_tiebreak_ranking(self.VECTOR, self.LEXICAL, "lexical", 10)
         assert tied == ["l1", "v1", "l2", "v2", "l3", "v3"]
 
+    def test_a_tie_between_two_shared_documents_follows_the_leading_arms_rank(self) -> None:
+        # a and b both score 1/62 + 1/63 (above x's lone 1/61); lexical ranks
+        # b above a. A key that only asked "is it in the leading arm?" would
+        # keep shipped's a, b.
+        vector, lexical = ["x", "a", "b"], ["y", "b", "a"]
+        assert harness.fused_ranking(vector, lexical, "lexical", 10) == ["y", "a", "b", "x"]
+        assert harness.lead_tiebreak_ranking(vector, lexical, "lexical", 10) == [
+            "y", "b", "a", "x"
+        ]
+
     def test_the_policy_row_reaches_it_through_policy_ranking(self) -> None:
         rec = record(self.VECTOR, self.LEXICAL, shipped_lead="lexical")
         assert harness.policy_ranking(rec, "shipped_lead_tiebreak", 10)[2] == "l2"
@@ -303,12 +313,10 @@ class TestLeadTiebreak:
 
     def test_existing_policies_are_unchanged(self) -> None:
         rec = record(self.VECTOR, self.LEXICAL, shipped_lead="lexical")
-        assert harness.policy_ranking(rec, "shipped", 10) == harness.fused_ranking(
-            self.VECTOR, self.LEXICAL, "lexical", 10
-        )
-        assert harness.policy_ranking(rec, "none", 10) == harness.fused_ranking(
-            self.VECTOR, self.LEXICAL, None, 10
-        )
+        # Literal orders, so a change to the shared fusion code cannot pass
+        # by moving both sides of the comparison at once.
+        assert harness.policy_ranking(rec, "shipped", 10) == ["l1", "v1", "v2", "l2", "v3", "l3"]
+        assert harness.policy_ranking(rec, "none", 10) == ["v1", "l1", "v2", "l2", "v3", "l3"]
         assert harness.POLICIES[:7] == (
             "shipped", "none", "vector", "lexical", "vector_only", "lexical_only", "oracle"
         )
