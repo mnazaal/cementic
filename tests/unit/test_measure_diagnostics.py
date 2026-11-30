@@ -432,6 +432,26 @@ class TestAdoptionRule:
         assert harness.command_pair(args) == 0
         assert "2 queries appear in more than one pooled file" in capsys.readouterr().out
 
+    def test_a_variant_over_other_queries_is_refused_not_a_traceback(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        from argparse import Namespace
+
+        base = self.ranks(tmp_path / "b.json", variant=self.S, queries="c.q", rank=5)
+        other = self.ranks(tmp_path / "v.json", variant=self.V, queries="h.q", rank=1)
+        args = Namespace(baseline=base, variant=other, also=None, json=False)
+        assert harness.command_pair(args) == 1
+        assert "not over the same queries" in capsys.readouterr().err
+
+    def test_the_overlap_note_gives_each_files_share(self) -> None:
+        # A 59-of-60 overlap must not read like a 1-title one.
+        a = frozenset((f"q{i}", "title") for i in range(60))
+        b = frozenset((f"q{i}", "title") for i in range(1, 61))
+        shared = harness.pooling_overlap([a, b])
+        assert shared == 59
+        assert "59 queries" in harness.format_overlap(shared, [a, b])
+        assert "98% of file 1, 98% of file 2" in harness.format_overlap(shared, [a, b])
+
     def test_the_same_query_file_twice_is_refused(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:

@@ -394,6 +394,19 @@ class TestAblateOverSeveralCaches:
         assert harness.command_ablate(Namespace(arms=arms, depth=10)) == 0
         out = capsys.readouterr().out
         assert "A5 rule: FAIL" in out and "\ntitle" in out and "control:title" not in out
+        assert "note:" not in out
+
+    def test_two_caches_sharing_queries_print_the_overlap(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        from argparse import Namespace
+
+        # 6 records each; text "s" makes q s:0..s:5 in both, but b has 2 more
+        # of its own, so the sets differ and only the shared 6 are noted.
+        a = self.cache(tmp_path / "a.json", 6, text="s")
+        b = self.cache(tmp_path / "b.json", 8, text="s")
+        assert harness.command_ablate(Namespace(arms=[a, b], depth=10)) == 0
+        assert "6 queries appear in more than one pooled file" in capsys.readouterr().out
 
     def test_a_cache_fetched_at_another_limit_is_refused(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]

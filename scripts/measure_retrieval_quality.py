@@ -2290,8 +2290,8 @@ def command_ablate(args: argparse.Namespace) -> int:
     except ValueError as error:
         print(str(error), file=sys.stderr)
         return 1
-    if format_overlap(shared):
-        print(format_overlap(shared))
+    if shared:
+        print(format_overlap(shared, contents))
     for kind, rows in ablation(records, args.depth).items():
         n = sum(1 for r in records if r.kind == kind)
         print(format_ablation(kind, rows, n, args.depth))
@@ -3255,13 +3255,25 @@ def pooling_overlap(files: list[frozenset[tuple[str, ...]]]) -> int:
     return sum(1 for count in seen.values() if count > 1)
 
 
-def format_overlap(shared: int) -> str:
-    """The shared-queries note, empty when there are none (pure)."""
+def format_overlap(shared: int, files: list[frozenset[tuple[str, ...]]]) -> str:
+    """The shared-queries note with each file's shared share, or "" (pure).
+
+    The share separates one shared title from a near-copy of a file.
+    """
     if not shared:
         return ""
+    counts: dict[tuple[str, ...], int] = {}
+    for current in files:
+        for query in current:
+            counts[query] = counts.get(query, 0) + 1
+    shares = ", ".join(
+        f"{round(100 * sum(counts[q] > 1 for q in f) / len(f))}% of file {i}"
+        for i, f in enumerate(files, start=1)
+        if f
+    )
     return (
-        f"note: {shared} queries appear in more than one pooled file; each counts once "
-        "per file in the pooled verdict"
+        f"note: {shared} queries appear in more than one pooled file ({shares}); each "
+        "counts once per file in the pooled verdict"
     )
 
 
@@ -3605,19 +3617,22 @@ def command_pair(args: argparse.Namespace) -> int:
                     f"{settings_v['variant']!r}; the first pair compares "
                     f"{first['variant']!r} with {first_var['variant']!r}: one verdict, one variant"
                 )
-        shared = pooling_overlap(
-            [frozenset((r["query"], r["kind"]) for r in load_rank_file(b)) for b, _ in paths]
-        )
+        contents: list[frozenset[tuple[str, ...]]] = [
+            frozenset((r["query"], r["kind"]) for r in load_rank_file(b)) for b, _ in paths
+        ]
+        shared = pooling_overlap(contents)
+        # Inside the try: a variant over other queries, or a bad rank in it,
+        # is a refusal on stderr, not a traceback.
+        pairing: dict[str, dict[str, Any]] = {}
+        for n, (base, var) in enumerate(paths, start=1):
+            for kind, row in pair_ranks(load_rank_file(base), load_rank_file(var)).items():
+                pairing[f"{n}:{base.stem}:{kind}" if len(paths) > 1 else kind] = row
     except ValueError as error:
         print(str(error), file=sys.stderr)
         return 1
-    pairing: dict[str, dict[str, Any]] = {}
-    for n, (base, var) in enumerate(paths, start=1):
-        for kind, row in pair_ranks(load_rank_file(base), load_rank_file(var)).items():
-            pairing[f"{n}:{base.stem}:{kind}" if len(paths) > 1 else kind] = row
     print(format_pairing(pairing))
-    if format_overlap(shared):
-        print(format_overlap(shared))
+    if shared:
+        print(format_overlap(shared, contents))
     if args.json:
         verdict = adoption_verdict(
             {kind: (r["better_top10"], r["worse_top10"]) for kind, r in pairing.items()}
