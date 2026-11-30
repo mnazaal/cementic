@@ -78,7 +78,9 @@ def test_the_guarded_connection_path_refuses_writes(pg_engine, pg_config) -> Non
         with engine.connect() as conn:
             with pytest.raises(DBAPIError, match="read-only transaction"):
                 conn.execute(text("CREATE EXTENSION IF NOT EXISTS pg_trgm"))
-            # Reads still work.
+        # Reads still work. A fresh connection: the refused write above
+        # aborted that one's transaction, as Postgres does for any error.
+        with engine.connect() as conn:
             assert conn.execute(text("SELECT 1")).scalar() == 1
     finally:
         engine.dispose()
