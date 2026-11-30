@@ -4,9 +4,10 @@
 ## Where the work stands
 
 **Entry point:** **Wave A plan, 2026-11-26** (under "Wave A" in the
-execution order). Next action: Phase 1 of that plan, the four code lanes,
-started only after the user confirms it in the new session. The user asked
-for the plan and then for this handoff, so no Wave A code exists yet.
+execution order). *Corrected 2026-11-30, this session moved it on:* Phase 1
+is built on `claude/wavea-integration` (item 4 done, the rider FAIL stands).
+Next: the user fast-forwards `main` to it, the open A5 metric question under
+"Phase 1 built" is decided, then Phase 2.
 
 **State:** `main` @ `a73fa70`, the same as `origin/main`. Every audit repair,
 the two post-deploy fixes and the docs are merged and pushed. No unmerged
@@ -26,9 +27,9 @@ script and nothing else.
 - "Wave A is deferred" (2026-11-24 decision log) is superseded: the user
   resumed it 2026-11-26.
 - Wave A's intro still says A1-A3 decide whether the ~108 h rebuild is worth
-  running. In fact Wave D is EMPTY: the riders failed 2026-10-23. The rebuild
-  comes back only if Phase 1's re-check finds that A1's scoring fix overturns
-  that verdict.
+  running. In fact Wave D is EMPTY: the riders failed 2026-10-23, and the
+  2026-11-30 re-check (Phase 1 item 4, done) confirmed A1's scoring fix leaves
+  that verdict unchanged. The rebuild stays parked.
 - `eval/queries.json` is public now that the repository is public. New query
   sets stay outside the repo (decision log 2026-11-26).
 
@@ -642,11 +643,49 @@ only.
 4. Re-embed re-check: does A1's `UNRANKED` scoring fix change the 2026-10-23
    rider FAIL? Work from `~/.cache/cementic-waves/` (`rider-arm.log` and the
    caches beside it). If a live re-run is needed, it joins Phase 2.
+   **DONE 2026-11-30: the FAIL stands, the re-embed stays parked.** Re-scored
+   offline from the cached arms with `main` @ `697bdb3`; the output is
+   identical to the 2026-10-23 log, digit for digit
+   (`~/.cache/cementic-waves/rider-arm-rescore-2026-11-30.log`, 14 s). The
+   fix cannot move this verdict: the rule is `paired_at_1`, which counts only
+   rank 1, and neither the old "one past the pool" credit nor `UNRANKED` is
+   rank 1. No live re-run joins Phase 2.
 
 The pre-registered rules land in the same merge, before any data: A4's typo
 fallback, A5's tie order, and C7 and D10 are each adopted only if they beat
 the shipped path by a paired sign test at p < 0.01 on their target set and do
 not lose on the other sets.
+**Open, 2026-11-30: the rule names no metric, and A5 cannot pass on recall@1.**
+A leading-arm tie-break never moves rank 1, since both orders pin the leading
+arm's first document there; `ablate` prints its recall@1 pairing as 0/0, p = 1,
+by construction. The metric, the target sets and what "not lose" means go here
+before any Phase 2 number is read.
+
+**Phase 1 built, 2026-11-30, on `claude/wavea-integration`** (three lanes,
+rebased linear, each reviewed by a fresh agent and repaired; repairs reviewed).
+What Phase 2 needs to know:
+- Every live connection the script opens is read-only, `Searcher` included. Its
+  search-lease write is refused and swallowed, so a running worker does not
+  see `score` as search traffic.
+- `score --variant shipped|scoped-lexical|lexical-tiebreak --ranks-out <file>`
+  writes per-query ranks outside the repo; `pair <base> <variant>` runs the
+  sign tests per kind, and refuses files scored at a different `--depth` or
+  lexical pool. `ties` and `explain` are D10's and C7's diagnostics; `explain`
+  output embeds query text, so redact it before quoting here.
+- `build --kinds hard` emits `identifier-split`, `typo-1word`, `typo-2word`
+  and `phrase-unmatchable`, whose gold the shipped lexical arm cannot return
+  (neither the exact match nor the relaxed fallback reaches it), plus
+  `title-dropped`, `title-reordered` and `paraphrase`, which are title recall
+  under imperfect memory and are NOT lexically filtered. Output defaults to
+  `~/.local/share/cementic/eval/hard-queries.json`; build refuses any path in
+  the repo except the control's own rebuild.
+- Paraphrases: `build` writes a titles-only file and a separate key file, both
+  carrying a build token. Give the blind agent the titles file alone; its
+  answers must echo the token, or `paraphrase` refuses them.
+- A5: `ablate` carries `shipped_lead_tiebreak` (and lexical/vector controls).
+  Offline on the 2026-09-23 arms it reproduces the 2026-11-24 probe exactly.
+- A4 has no variant: Phase 2 measures recall on the typo sets, and an
+  edit-distance path would be a new lane if that number calls for one.
 
 *Phase 2 — live runs, by the agent, serial, a few hours.* Every run is read-only
 and uses the live daemon on port 11555.
@@ -2001,6 +2040,8 @@ at any rank, 7 worse) yet lowers recall@1, so the ranks it improves are below
 the top. *Revisit when:* a rebuild is authorized for another reason; the
 riders are free to ride it, since they did not hurt. Log:
 `~/.cache/cementic-waves/rider-arm.log`.
+*Re-checked 2026-11-30 after A1's `UNRANKED` fix: unchanged, FAIL stands*
+(Wave A Phase 1 item 4; `rider-arm-rescore-2026-11-30.log` beside it).
 *Anti-scope:* no per-rider attribution and no new chunk size; 2b's re-derived
 `chunk_size` rides along only if the rebuild runs.
 
