@@ -13,6 +13,10 @@ are allowed to move the query set:
               Thousands of document-frequency queries; minutes. Run once.
     perturb   Derive imperfectly-recalled variants of the phrase set and add
               them to that file. Pure rewrite, no corpus, no model; instant.
+    paraphrase
+              Add a blind agent's title paraphrases to a query file, keyed to
+              their gold. `build --kinds ...,paraphrase` writes the titles-only
+              input that agent sees. Pure rewrite; instant.
     score     Read that file, run each query through the real search path, and
               print recall@1 / recall@10 / MRR per set. Needs the embedding
               server; seconds per query.
@@ -55,6 +59,8 @@ label free and the query set re-buildable on a different corpus.
 Usage:
     uv run python scripts/measure_retrieval_quality.py build -o eval/queries.json
     uv run python scripts/measure_retrieval_quality.py perturb -q eval/queries.json
+    uv run python scripts/measure_retrieval_quality.py build --kinds hard,paraphrase
+    uv run python scripts/measure_retrieval_quality.py paraphrase --answers answers.json
     uv run python scripts/measure_retrieval_quality.py score -q eval/queries.json
     uv run python scripts/measure_retrieval_quality.py score -q Q --variant scoped-lexical \
         --ranks-out ~/.local/share/cementic/eval/ranks-scoped.json
@@ -222,6 +228,12 @@ BUILD_KINDS = LEGACY_KINDS + HARD_KINDS
 #: Default home of the A3 sets: outside the repo, which is public
 #: (decision 2026-11-26, "Outside the repo").
 HARD_OUT_DIR = "~/.local/share/cementic/eval"
+
+#: Chunks read per document for identifiers (anywhere in the paper, so more
+#: than the phrase set's six) and for mangled spans (the SQL prefilter scans
+#: this many after the first two).
+IDENTIFIER_CHUNKS = 40
+MANGLE_SCAN_CHUNKS = 60
 
 
 #: Where `arms` caches candidate lists. Outside the repo on purpose: it holds
@@ -1569,13 +1581,19 @@ def is_known_item(conn: Connection, query: str, gold_id: int) -> bool:
 
 
 def sample_documents(
-    conn: Connection, collection: str, rng: random.Random
+    conn: Connection, collection: str, rng: random.Random, *, ordered: bool = False
 ) -> list[tuple[int, str]]:
-    """Every live document in the collection, shuffled."""
+    """Every live document in the collection, shuffled.
+
+    `ordered` sorts by id before the shuffle. Without it the row order is
+    whatever the heap returns, so a seed alone does not fix the draw; the A3
+    kinds ask for it, the legacy kinds keep the query they were drawn with.
+    """
     rows = conn.execute(
         text(
             "select id, source_path from source_documents "
             "where collection = :col and status <> 'deleted'"
+            + (" order by id" if ordered else "")
         ),
         {"col": collection},
     ).fetchall()
@@ -1666,19 +1684,190 @@ def build_phrase_set(conn: Connection, docs: list[tuple[int, str]], n: int) -> l
     return out
 
 
+def matches_document(conn: Connection, query: str, doc_id: int) -> bool:
+    """Whether `query` is an exact full-text match for any chunk of `doc_id`.
+
+    The lexical arm's own predicate (`to_tsvector @@ plainto_tsquery`, as in
+    `vector_store`), asked of one document. `is_known_item` cannot answer this
+    for the A3 kinds: it reads at most `MATCH_PROBE_ROWS` matching chunks, so a
+    gold that matches but sits past the probe would look like a non-match.
+    """
+    return bool(
+        conn.execute(
+            text(
+                "select exists (select 1 from chunks_v2 where document_id = :d "
+                f"and to_tsvector('{LEXICAL_TEXT_CONFIG}', content) "
+                f"@@ plainto_tsquery('{LEXICAL_TEXT_CONFIG}', :q))"
+            ),
+            {"d": doc_id, "q": query},
+        ).scalar()
+    )
+
+
+def document_chunks(
+    conn: Connection, doc_id: int, *, offset: int = 0, limit: int = 8
+) -> list[str]:
+    """Chunk texts of one document in order (shell)."""
+    rows = conn.execute(
+        text(
+            "select content from chunks_v2 where document_id = :d "
+            "order by chunk_index offset :o limit :n"
+        ),
+        {"d": doc_id, "o": offset, "n": limit},
+    ).fetchall()
+    return [row[0] for row in rows]
+
+
+def build_identifier_set(conn: Connection, docs: list[tuple[int, str]], n: int) -> list[Query]:
+    """`identifier-split`: `InstantNGP` typed as `instant ngp` (shell).
+
+    Accepted when the identifier itself is a known item for the document (so
+    the document holds it and nothing else does) and the typed form is not an
+    exact full-text match for that document. The second predicate is the
+    reverse of `is_known_item`'s.
+    """
+    out: list[Query] = []
+    tried = 0
+    for doc_id, source_path in docs:
+        if len(out) >= n:
+            break
+        candidates: set[str] = set()
+        for chunk in document_chunks(conn, doc_id, limit=IDENTIFIER_CHUNKS):
+            candidates.update(identifier_candidates(chunk))
+        for token in sorted(candidates, key=lambda t: (-len(t), t))[:10]:
+            typed = split_identifier(token)
+            if typed is None:
+                continue
+            tried += 1
+            if is_known_item(conn, token, doc_id) and not matches_document(conn, typed, doc_id):
+                out.append(
+                    Query(query=typed, gold=document_key(source_path), kind="identifier-split")
+                )
+                break
+    print(f"  identifier-split: tried {tried} candidates -> accepted {len(out)}", flush=True)
+    return out
+
+
+def build_typo_one_set(
+    conn: Connection, docs: list[tuple[int, str]], n: int, seed: int
+) -> list[Query]:
+    """`typo-1word`: a rare token with one slip, whose clean form is a known item (shell).
+
+    The typo must not be an exact full-text match for the gold, or it is not a
+    typo as far as the lexical arm can tell.
+    """
+    out: list[Query] = []
+    tried = 0
+    for doc_id, source_path in docs:
+        if len(out) >= n:
+            break
+        candidates: set[str] = set()
+        for chunk in document_chunks(conn, doc_id):
+            candidates.update(
+                t for t in TOKEN_RE.findall(chunk) if t not in STOPWORDS and len(t) > TYPO_MIN_WORD
+            )
+        for token in sorted(candidates, key=lambda t: (-len(t), t))[:10]:
+            tried += 1
+            if not is_known_item(conn, token, doc_id):
+                continue
+            damaged = corrupt_word(token, random.Random(f"{seed}:typo-1word:{token}"))
+            if damaged is not None and not matches_document(conn, damaged, doc_id):
+                out.append(
+                    Query(query=damaged, gold=document_key(source_path), kind="typo-1word")
+                )
+                break
+    print(f"  typo-1word: tried {tried} candidates -> accepted {len(out)}", flush=True)
+    return out
+
+
+def build_typo_two_set(
+    conn: Connection, docs: list[tuple[int, str]], n: int, seed: int
+) -> list[Query]:
+    """`typo-2word`: a two-word known item with one word slipped (shell)."""
+    out: list[Query] = []
+    tried = 0
+    for doc_id, source_path in docs:
+        if len(out) >= n:
+            break
+        candidates: list[str] = []
+        for chunk in document_chunks(conn, doc_id, offset=2, limit=6):
+            candidates.extend(two_word_candidates(chunk))
+        for pair in sorted(set(candidates), key=lambda p: (-len(p), p))[:12]:
+            tried += 1
+            if not is_known_item(conn, pair, doc_id):
+                continue
+            damaged = corrupt_phrase(pair, random.Random(f"{seed}:typo-2word:{pair}"))
+            if damaged is not None and not matches_document(conn, damaged, doc_id):
+                out.append(
+                    Query(query=damaged, gold=document_key(source_path), kind="typo-2word")
+                )
+                break
+    print(f"  typo-2word: tried {tried} candidates -> accepted {len(out)}", flush=True)
+    return out
+
+
+def build_unmatchable_set(conn: Connection, docs: list[tuple[int, str]], n: int) -> list[Query]:
+    """`phrase-unmatchable`: a phrase the stored text spells in a way FTS cannot match (shell).
+
+    Three database predicates, all on the clean phrase a person types:
+    the raw span as stored matches the gold (the phrase really is in its text),
+    the clean phrase does not match the gold, and at most
+    `MAX_MATCHING_DOCUMENTS` other documents match it, so a different
+    legitimate answer does not turn recall@1 into noise.
+    """
+    out: list[Query] = []
+    tried = 0
+    for doc_id, source_path in docs:
+        if len(out) >= n:
+            break
+        rows = conn.execute(
+            text(
+                "select content from ("
+                "  select content from chunks_v2 where document_id = :d "
+                "  order by chunk_index offset 2 limit :scan"
+                ") c where content ~ :pat limit 10"
+            ),
+            {"d": doc_id, "scan": MANGLE_SCAN_CHUNKS, "pat": MANGLE_SQL_RE},
+        ).fetchall()
+        candidates: list[tuple[str, str]] = []
+        for (chunk,) in rows:
+            candidates.extend(mangled_phrase_candidates(chunk))
+        for raw, clean in candidates[:12]:
+            tried += 1
+            if not matches_document(conn, raw, doc_id) or matches_document(conn, clean, doc_id):
+                continue
+            others = set(matching_document_ids(conn, clean, MATCH_PROBE_ROWS))
+            if len(others) <= MAX_MATCHING_DOCUMENTS:
+                out.append(
+                    Query(query=clean, gold=document_key(source_path), kind="phrase-unmatchable")
+                )
+                break
+    print(f"  phrase-unmatchable: tried {tried} candidates -> accepted {len(out)}", flush=True)
+    return out
+
+
 # --------------------------------------------------------------------------
 # Commands
 # --------------------------------------------------------------------------
 
 
 def command_build(args: argparse.Namespace) -> int:
+    try:
+        kinds = parse_kinds(args.kinds)
+        out = Path(args.out).expanduser() if args.out else default_output(kinds).expanduser()
+        check_output_path(out, kinds)
+    except ValueError as error:
+        print(str(error), file=sys.stderr)
+        return 1
+    seed = args.seed
+    hard = any(k in HARD_KINDS for k in kinds)
     config = guarded_config()
     engine = get_engine(config.database.url)
-    rng = random.Random(SEED)
+    rng = random.Random(seed)
     t0 = time.perf_counter()
 
     with engine.connect() as conn:
-        docs = sample_documents(conn, args.collection, rng)
+        docs = sample_documents(conn, args.collection, rng, ordered=hard)
         if not docs:
             print(f"no live documents in collection {args.collection!r}", file=sys.stderr)
             return 1
@@ -1695,27 +1884,42 @@ def command_build(args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
             return 1
-        queries = (
-            build_rare_token_set(conn, docs, args.n)
-            + build_title_set(conn, docs, args.n)
-            + build_phrase_set(conn, docs, args.n)
-        )
+        queries: list[Query] = []
+        if "rare-token" in kinds:
+            queries += build_rare_token_set(conn, docs, args.n)
+        titles: list[Query] = []
+        if {"title", "title-dropped", "title-reordered", "paraphrase"} & set(kinds):
+            titles = build_title_set(conn, docs, args.n)
+        if "title" in kinds:
+            queries += titles
+        if "phrase" in kinds:
+            queries += build_phrase_set(conn, docs, args.n)
+        if "identifier-split" in kinds:
+            queries += build_identifier_set(conn, docs, args.n)
+        if "typo-1word" in kinds:
+            queries += build_typo_one_set(conn, docs, args.n, seed)
+        if "typo-2word" in kinds:
+            queries += build_typo_two_set(conn, docs, args.n, seed)
+        if "phrase-unmatchable" in kinds:
+            queries += build_unmatchable_set(conn, docs, args.n)
+        variants = title_variant_queries(titles, seed)
+        queries += [q for q in variants if q.kind in kinds]
 
-    payload = {
-        "collection": args.collection,
-        "seed": SEED,
-        # Recorded for provenance only. `score --depth` is what decides the
-        # depth a run measures at, because one query set is scored at several.
-        "depth": DEFAULT_DEPTH,
-        "queries": [asdict(q) for q in queries],
-    }
-    out = Path(args.out)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n")
-    print(
-        f"\nwrote {len(queries)} queries to {out} in {time.perf_counter() - t0:.0f}s",
-        flush=True,
-    )
+    # Recorded for provenance only: `score --depth` decides the depth a run
+    # measures at, because one query set is scored at several.
+    report = write_query_set(out, args.collection, seed, queries)
+    if "paraphrase" in kinds:
+        titles_path, key_path = paraphrase_paths(out)
+        titles_payload, key = paraphrase_files(titles)
+        titles_path.write_text(json.dumps(titles_payload, indent=2) + "\n")
+        key_path.write_text(json.dumps(key, indent=2, sort_keys=True) + "\n")
+        print(
+            f"\nblind-agent input (titles only): {titles_path}\n"
+            f"key (keep it from the agent):    {key_path}",
+            flush=True,
+        )
+    print(f"\nwrote {len(queries)} queries in {time.perf_counter() - t0:.0f}s", flush=True)
+    print_build_report(out, report)
     return 0
 
 
@@ -1747,6 +1951,54 @@ def command_perturb(args: argparse.Namespace) -> int:
     path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n")
     print(f"\nwrote {len(payload['queries'])} queries to {path}", flush=True)
     return 0
+
+
+def paraphrase_paths(out: Path) -> tuple[Path, Path]:
+    """(titles-only input, id -> gold key) beside a query file."""
+    return (
+        out.with_name(f"{out.stem}.paraphrase-titles.json"),
+        out.with_name(f"{out.stem}.paraphrase-key.json"),
+    )
+
+
+def command_paraphrase(args: argparse.Namespace) -> int:
+    """Add the blind agent's paraphrases to a query file, in place.
+
+    No corpus access. Idempotent: the `paraphrase` kind is dropped and
+    regenerated, so a second answer file replaces the first.
+    """
+    path = Path(args.queries).expanduser()
+    titles_path, key_path = paraphrase_paths(path)
+    if args.key:
+        key_path = Path(args.key).expanduser()
+    if args.titles:
+        titles_path = Path(args.titles).expanduser()
+    payload = json.loads(path.read_text())
+    key = json.loads(key_path.read_text())
+    titles_payload = json.loads(titles_path.read_text())
+    answers = json.loads(Path(args.answers).expanduser().read_text())
+
+    queries, problems = paraphrase_queries(key, titles_payload, answers)
+    for problem in problems:
+        print(f"  rejected {problem}", file=sys.stderr)
+    print(f"  paraphrase: {len(queries)}/{len(key)} accepted, {len(problems)} rejected", flush=True)
+    if not queries:
+        return 1
+    payload["queries"] = [q for q in payload["queries"] if q["kind"] != "paraphrase"] + [
+        asdict(q) for q in queries
+    ]
+    report = dump_query_payload(path, payload)
+    print_build_report(path, report)
+    return 0
+
+
+def print_build_report(path: Path, report: dict[str, Any]) -> None:
+    """The three facts PLAN.md records for a query file: SHA-256, seed, counts."""
+    print(f"\nfile    {path}")
+    print(f"sha256  {report['sha256']}")
+    print(f"seed    {report['seed']}")
+    for kind, count in report["counts"].items():
+        print(f"  {kind}: {count}")
 
 
 def command_score(args: argparse.Namespace) -> int:
@@ -3013,8 +3265,32 @@ def main() -> int:
     build = sub.add_parser("build", help="draw query sets from the corpus")
     build.add_argument("-c", "--collection", default="papers")
     build.add_argument("-n", type=int, default=60, help="queries per set")
-    build.add_argument("-o", "--out", default="eval/queries.json")
+    build.add_argument(
+        "-o",
+        "--out",
+        default=None,
+        help="default eval/queries.json for the legacy kinds, "
+        f"{HARD_OUT_DIR}/hard-queries.json once any A3 kind is drawn",
+    )
+    build.add_argument(
+        "--kinds",
+        default=",".join(LEGACY_KINDS),
+        help=f"comma-separated, from {', '.join(BUILD_KINDS)}; 'hard' is title plus every "
+        "A3 kind. `paraphrase` writes the titles-only file for the blind agent",
+    )
+    build.add_argument(
+        "--seed", type=int, default=SEED, help="document draw and typo seed (default: SEED)"
+    )
     build.set_defaults(func=command_build)
+
+    paraphrase = sub.add_parser(
+        "paraphrase", help="add the blind agent's paraphrases to a query file"
+    )
+    paraphrase.add_argument("-q", "--queries", default=f"{HARD_OUT_DIR}/hard-queries.json")
+    paraphrase.add_argument("--answers", required=True, help="JSON the blind agent wrote")
+    paraphrase.add_argument("--titles", default=None, help="titles-only input `build` wrote")
+    paraphrase.add_argument("--key", default=None, help="id -> gold key `build` wrote")
+    paraphrase.set_defaults(func=command_paraphrase)
 
     perturb = sub.add_parser("perturb", help="add perturbed phrase sets to a query file")
     perturb.add_argument("-q", "--queries", default="eval/queries.json")

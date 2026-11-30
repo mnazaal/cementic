@@ -841,7 +841,8 @@ class TestTwoWordCandidates:
 
 class TestNormalizeMangled:
     def test_joins_a_line_break_hyphen(self) -> None:
-        assert harness.normalize_mangled("max- imizing the likelihood") == "maximizing the likelihood"
+        raw = "max- imizing the likelihood"
+        assert harness.normalize_mangled(raw) == "maximizing the likelihood"
 
     def test_expands_a_ligature(self) -> None:
         assert harness.normalize_mangled("eﬃcient training") == "efficient training"
@@ -1040,3 +1041,192 @@ class TestWriteQuerySet:
         assert one["counts"] == {"typo-1word": 1, "typo-2word": 1}
         assert one["seed"] == 7
         assert json.loads((tmp_path / "one.json").read_text())["seed"] == 7
+
+
+# --------------------------------------------------------------------------
+# `build` end to end over an in-memory stand-in for the database
+# --------------------------------------------------------------------------
+#
+# The scratch-Postgres test (tests/integration/test_retrieval_quality_build_pg.py)
+# is the real check of the SQL. This stand-in exists so the Python around the
+# SQL -- argument handling, the draw, the files and the report -- is exercised
+# in the sandbox, where Postgres is unreachable. Its full-text match is a crude
+# lowercase word-set AND with no stemming, which is enough for words that are
+# either present verbatim or absent.
+
+import re as _re  # noqa: E402
+
+FAKE_CORPUS = {
+    "2021-zorbulating-gradient-quixotic-networks.pdf": [
+        "Abstract. We introduce QuixotiNGP, a sampler for volumetric fields.",
+        "Pelargonium coefficients govern the sampler. Plasma conduit geometry is fixed.",
+        "Further, the plasma conduit geometry constrains growth. "
+        "We study the problem of max- imizing the likelihood under noise.",
+        "Results follow. Vesicle transport remains slow in every regime we tried.",
+    ],
+    "2019-attention-based-frog-locomotion-study.pdf": [
+        "Abstract. Frogs leap across ponds with remarkable regularity.",
+        "Hindlimb tendons store elastic energy during each leap.",
+        "We describe a novel eﬃcient locomotion model for amphibian leaping. "
+        "Tendon stiffness controls the leap.",
+        "Conclusions follow from the tendon stiffness measurements reported above.",
+    ],
+    "2018-deep-weather-model-calibration.pdf": [
+        "Abstract. Barometric calibration of regional weather models.",
+        "Isobar spacing varies by region and season.",
+        "Calibration of the barometric ensemble uses historical isobar records.",
+        "Humidity sensors drift slowly over several seasons of deployment.",
+    ],
+}
+
+
+def _words(value: str) -> set[str]:
+    return set(_re.findall(r"[^\W_]+", value.lower()))
+
+
+class FakeResult:
+    def __init__(self, rows: list[tuple]) -> None:
+        self.rows = rows
+
+    def fetchall(self) -> list[tuple]:
+        return self.rows
+
+    def scalar(self):
+        return self.rows[0][0] if self.rows else None
+
+
+class FakeConnection:
+    """Answers exactly the statements the A3 builders issue."""
+
+    def __init__(self) -> None:
+        self.docs = {
+            i: (f"/docs/{name}", chunks) for i, (name, chunks) in enumerate(FAKE_CORPUS.items(), 1)
+        }
+
+    def __enter__(self) -> "FakeConnection":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        return None
+
+    def _matches(self, chunk: str, query: str) -> bool:
+        wanted = _words(query)
+        return bool(wanted) and wanted <= _words(chunk)
+
+    def execute(self, statement, params: dict | None = None) -> FakeResult:
+        sql, p = str(statement), params or {}
+        if "from source_documents" in sql and "select id, source_path" in sql:
+            return FakeResult([(i, path) for i, (path, _c) in self.docs.items()])
+        if sql.startswith("select exists"):
+            chunks = self.docs[p["d"]][1]
+            return FakeResult([(any(self._matches(c, p["q"]) for c in chunks),)])
+        if sql.startswith("select document_id from ("):
+            hits = [
+                (i,)
+                for i, (_path, chunks) in self.docs.items()
+                for c in chunks
+                if self._matches(c, p["q"])
+            ]
+            return FakeResult(hits[: p["lim"]])
+        if "~ :pat" in sql:
+            pattern = p["pat"].replace("[[:alpha:]]", r"[^\W\d_]").replace("[[:space:]]", r"\s")
+            chunks = self.docs[p["d"]][1][2 : 2 + p["scan"]]
+            return FakeResult([(c,) for c in chunks if _re.search(pattern, c)][:10])
+        if "order by chunk_index" in sql and "limit :n" in sql:
+            chunks = self.docs[p["d"]][1]
+            return FakeResult([(c,) for c in chunks[p["o"] : p["o"] + p["n"]]])
+        raise AssertionError(f"unexpected statement: {sql}")
+
+
+class FakeEngine:
+    def connect(self) -> FakeConnection:
+        return FakeConnection()
+
+
+class TestBuildOverFakeDatabase:
+    KINDS = "hard"
+
+    def build(self, tmp_path, monkeypatch, seed: int = 11, out: str = "hard.json"):
+        from types import SimpleNamespace
+
+        monkeypatch.setattr(
+            harness, "get_config", lambda: SimpleNamespace(database=SimpleNamespace(url="fake"))
+        )
+        monkeypatch.setattr(harness, "get_engine", lambda _url: FakeEngine())
+        args = SimpleNamespace(
+            collection="papers", n=2, out=str(tmp_path / out), kinds=self.KINDS, seed=seed
+        )
+        assert harness.command_build(args) == 0
+        return tmp_path / out
+
+    def test_every_a3_kind_is_emitted_with_the_right_gold(self, tmp_path, monkeypatch) -> None:
+        out = self.build(tmp_path, monkeypatch)
+        queries = [harness.Query(**q) for q in json.loads(out.read_text())["queries"]]
+        kinds = {q.kind for q in queries}
+        assert kinds == set(harness.HARD_KINDS) - {"paraphrase"} | {"title"}
+        quixoti = "2021-zorbulating-gradient-quixotic-networks.pdf"
+        assert [q.query for q in queries if q.kind == "identifier-split"] == ["quixoti ngp"]
+        assert all(q.gold == quixoti for q in queries if q.kind == "identifier-split")
+        unmatchable = [q for q in queries if q.kind == "phrase-unmatchable"]
+        assert any("maximizing" in q.query and q.gold == quixoti for q in unmatchable)
+        assert all(
+            q.gold.endswith(".pdf") and len(q.query.split()) == 2
+            for q in queries
+            if q.kind == "typo-2word"
+        )
+
+    def test_typo_and_identifier_queries_are_not_matches_for_their_gold(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        out = self.build(tmp_path, monkeypatch)
+        conn = FakeConnection()
+        by_gold = {path.rsplit("/", 1)[-1]: i for i, (path, _c) in conn.docs.items()}
+        not_matches = {"identifier-split", "typo-1word", "typo-2word", "phrase-unmatchable"}
+        for raw in json.loads(out.read_text())["queries"]:
+            if raw["kind"] in not_matches:
+                assert not harness.matches_document(conn, raw["query"], by_gold[raw["gold"]]), raw
+
+    def test_same_seed_same_bytes_and_a_report_with_sha_seed_counts(
+        self, tmp_path, monkeypatch, capsys
+    ) -> None:
+        one = self.build(tmp_path, monkeypatch, out="one.json")
+        report = capsys.readouterr().out
+        two = self.build(tmp_path, monkeypatch, out="two.json")
+        assert one.read_bytes() == two.read_bytes()
+        import hashlib
+
+        assert hashlib.sha256(one.read_bytes()).hexdigest() in report
+        assert "seed    11" in report
+        assert "identifier-split: 1" in report
+
+    def test_writes_a_titles_only_blind_input_beside_the_set(self, tmp_path, monkeypatch) -> None:
+        out = self.build(tmp_path, monkeypatch)
+        titles_path, key_path = harness.paraphrase_paths(out)
+        blob = titles_path.read_text()
+        assert ".pdf" not in blob and "docs/" not in blob
+        assert set(json.loads(key_path.read_text()).values()) <= set(FAKE_CORPUS)
+
+    def test_paraphrase_command_adds_the_kind_keyed_to_gold(self, tmp_path, monkeypatch) -> None:
+        from types import SimpleNamespace
+
+        out = self.build(tmp_path, monkeypatch)
+        titles_path, key_path = harness.paraphrase_paths(out)
+        first = json.loads(titles_path.read_text())["items"][0]["id"]
+        key = json.loads(key_path.read_text())
+        answers = tmp_path / "answers.json"
+        answers.write_text(json.dumps({first: "a quite different wording"}))
+        args = SimpleNamespace(queries=str(out), answers=str(answers), titles=None, key=None)
+        assert harness.command_paraphrase(args) == 0
+        assert harness.command_paraphrase(args) == 0  # idempotent
+        added = [q for q in json.loads(out.read_text())["queries"] if q["kind"] == "paraphrase"]
+        expected = {"query": "a quite different wording", "gold": key[first], "kind": "paraphrase"}
+        assert added == [expected]
+
+    def test_refuses_new_kinds_into_the_control_file(self, tmp_path, monkeypatch, capsys) -> None:
+        from types import SimpleNamespace
+
+        args = SimpleNamespace(
+            collection="papers", n=2, out="eval/queries.json", kinds="typo-1word", seed=1
+        )
+        assert harness.command_build(args) == 1
+        assert "control" in capsys.readouterr().err
