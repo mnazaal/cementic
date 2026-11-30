@@ -1,66 +1,113 @@
 # cementic — architecture & design
 
-<!-- session-handoff:begin (2026-11-26) -->
+<!-- session-handoff:begin (2026-11-30) -->
 ## Where the work stands
 
-**Entry point:** **Wave A plan, 2026-11-26** (under "Wave A" in the
-execution order). *Corrected 2026-11-30, this session moved it on:* Phase 1
-is built on `claude/wavea-integration` (item 4 done, the rider FAIL stands).
-The adoption rule's metric was decided the same day (decision log). Next: the
-user fast-forwards `main` to it, then Phase 2.
+**Entry point:** Wave A, Phase 2: live runs, half done. Read "Phase 2
+pre-registration, 2026-11-30" and "A3 set as built" (both under "Wave A" in
+the execution order). Then do these, in order:
+1. Check that the A3 set is sound before reading any verdict. The shipped
+   numbers below came out far below the pre-registered prediction, so treat
+   that as a possible builder defect until checked (`debug-ml-research`).
+   - Run `arms` on both files. The pre-registered oracle check: `ablate`
+     must show `lexical_only` recall@10 exactly 0 on the four lexically
+     unreachable kinds.
+   - Read about 5 queries of each of those kinds next to their gold
+     documents, locally. The query text comes from the user's library, so
+     none of it goes in the repo.
+2. Finish the runs, one bare command each (listed below).
+3. Read the verdicts: one pooled `pair` per variant, and one pooled `ablate`.
+   Then write each verdict under its item, and the numbers to `LOG.md`.
 
-**State:** `main` @ `a73fa70`, the same as `origin/main`. Every audit repair,
-the two post-deploy fixes and the docs are merged and pushed. No unmerged
-agent work. One stale branch is left, `claude/leftovers` (in `main`); delete it
-with `git branch -d claude/leftovers`. The live service `cementic@papers` runs
-`main`'s code. It was restarted 2026-11-25 after `e7c5cb5` (later commits are
-docs only). It is healthy: `status` and `doctor` were clean on 2026-11-25, and
-on 2026-11-26 no connection held a transaction open.
+**User left mid-run (2026-11-30). Not yet routed:** results and numbers
+still to be written to `LOG.md` and to each item's verdict. They live in
+`~/.cache/cementic-phase2/` (below), outside the scratchpad.
 
-**Before Phase 2 can run (user action, not yet confirmed done):**
-    /sandbox exclude "uv run python scripts/measure_retrieval_quality.py *"
-Run it bare from the main checkout. The exclusion matches only that exact
-command shape, with no `cd`, pipe or env prefix. It runs `main`'s merged
-script and nothing else.
+**State:**
+- `main` @ `bbeb633` = `origin/main`. Wave A Phase 1 is merged and pushed by
+  the user; the lane branches and clones are deleted.
+- `claude/wavea-phase2` @ this commit holds docs only, unmerged: the
+  pre-registration, the A3 build record and this block. The user
+  fast-forwards `main` to it when convenient.
+- The commit is made in the clone `~/.cache/cementic-phase2-docs` and
+  fetched back.
+- `src/` is unchanged since `e7c5cb5`. The service runs it, healthy on
+  2026-11-30, and needs no restart.
 
-**Corrections to read before trusting older sections:**
-- "Wave A is deferred" (2026-11-24 decision log) is superseded: the user
-  resumed it 2026-11-26.
-- Wave A's intro still says A1-A3 decide whether the ~108 h rebuild is worth
-  running. In fact Wave D is EMPTY: the riders failed 2026-10-23, and the
-  2026-11-30 re-check (Phase 1 item 4, done) confirmed A1's scoring fix leaves
-  that verdict unchanged. The rebuild stays parked.
-- `eval/queries.json` is public now that the repository is public. New query
-  sets stay outside the repo (decision log 2026-11-26).
+**Phase 2 runs.** All are read-only. Ranks files and logs are in
+`~/.cache/cementic-phase2/` (logs under `logs/`).
 
-**Environment quirks (agent sessions, found 2026-11-24/26):**
-- The commit hook refuses any ref an agent creates outside `claude/*`. Cloning
-  or `git init` + fetch creates `main`, or re-checks old commits that carry a
-  `Co-Authored-By` trailer, and is refused. What works:
-  `git branch claude/<topic> main` in the repo, then
-  `git clone -b claude/<topic> <repo> $TMPDIR/<dir>`, commit there, then
-  `git fetch <dir> claude/<topic>:claude/<topic>` back.
-- The sandbox cannot reach Postgres or keep a daemon up between commands.
-  Run tests with the main `.venv/bin/python`, `PYTHONPATH=<tree>/src` and
-  `TIKTOKEN_CACHE_DIR=$HOME/.local/share/cementic/tiktoken`. A tree also needs
-  a `models` symlink to the main checkout's `models/`. Run PG tests bare from
-  the main checkout:
+| run | ranks file | state |
+|---|---|---|
+| control `score` shipped | `control-shipped.json` | done, 239 s |
+| control `score` scoped-lexical | `control-scoped-lexical.json` | done |
+| control `score` lexical-tiebreak | `control-lexical-tiebreak.json` | done |
+| A3 `score` shipped | `hard-shipped.json` | done, 283 s |
+| A3 `score` scoped-lexical | none | stopped mid-run, not done |
+| A3 `score` lexical-tiebreak | none | not started |
+| `arms` control, `arms` A3, `ties`, `explain` | none | not started |
+
+Remaining commands, from the main checkout:
+```
+uv run python scripts/measure_retrieval_quality.py score -q /u/71/ibrahin1/unix/.local/share/cementic/eval/hard-queries.json --variant scoped-lexical --ranks-out /u/71/ibrahin1/unix/.cache/cementic-phase2/hard-scoped-lexical.json
+uv run python scripts/measure_retrieval_quality.py score -q /u/71/ibrahin1/unix/.local/share/cementic/eval/hard-queries.json --variant lexical-tiebreak --ranks-out /u/71/ibrahin1/unix/.cache/cementic-phase2/hard-lexical-tiebreak.json
+uv run python scripts/measure_retrieval_quality.py arms -q eval/queries.json -o /u/71/ibrahin1/unix/.cache/cementic-phase2/arms-control.json
+uv run python scripts/measure_retrieval_quality.py arms -q /u/71/ibrahin1/unix/.local/share/cementic/eval/hard-queries.json -o /u/71/ibrahin1/unix/.cache/cementic-phase2/arms-hard.json
+uv run python scripts/measure_retrieval_quality.py ties -q eval/queries.json
+uv run python scripts/measure_retrieval_quality.py ties -q /u/71/ibrahin1/unix/.local/share/cementic/eval/hard-queries.json
+uv run python scripts/measure_retrieval_quality.py explain -q eval/queries.json
+uv run python scripts/measure_retrieval_quality.py pair /u/71/ibrahin1/unix/.cache/cementic-phase2/control-shipped.json /u/71/ibrahin1/unix/.cache/cementic-phase2/control-scoped-lexical.json --also /u/71/ibrahin1/unix/.cache/cementic-phase2/hard-shipped.json /u/71/ibrahin1/unix/.cache/cementic-phase2/hard-scoped-lexical.json
+uv run python scripts/measure_retrieval_quality.py pair /u/71/ibrahin1/unix/.cache/cementic-phase2/control-shipped.json /u/71/ibrahin1/unix/.cache/cementic-phase2/control-lexical-tiebreak.json --also /u/71/ibrahin1/unix/.cache/cementic-phase2/hard-shipped.json /u/71/ibrahin1/unix/.cache/cementic-phase2/hard-lexical-tiebreak.json
+uv run python scripts/measure_retrieval_quality.py ablate -a /u/71/ibrahin1/unix/.cache/cementic-phase2/arms-control.json -a /u/71/ibrahin1/unix/.cache/cementic-phase2/arms-hard.json
+```
+Measured cost: 0.66 s per query (`arms` assumed the same), so all of the
+above takes about 35 min.
+
+**Numbers so far (shipped `score`, recall@1 / recall@10, n=60 each).**
+- Control: rare-token 0.633 / 0.983, title 0.783 / 0.883, phrase 0.100 /
+  1.000, phrase-typo 0.100 / 0.650.
+- A3, title-recall kinds: title 0.717 / 0.850, title-dropped 0.600 / 0.800,
+  title-reordered 0.700 / 0.867, paraphrase 0.483 / 0.783.
+- A3, lexically unreachable kinds: identifier-split 0.067 / 0.067,
+  typo-1word 0.017 / 0.050, typo-2word 0.100 / 0.183, phrase-unmatchable
+  0.017 / 0.083. The pre-registration predicted 0.2-0.6 recall@10 for
+  typo-1word; observed 0.05.
+- If item 1 finds the A3 set sound, A4's agent-proposed rule (below 0.8)
+  opens an edit-distance lane.
+
+**Open decisions (the user's):**
+- D10 vs the adoption rule. Asked 2026-11-30, not yet answered. Under the
+  rule, D10's secondary key ships only if it wins at p < 0.01. D10's own
+  entry wants it for reproducibility. The recommendation was "ships unless it
+  loses".
+- A4's 0.8 threshold is agent-proposed, marked for review in the
+  pre-registration.
+
+**Environment quirks (agent sessions):**
+- **Sandbox exclusion.** The live script runs outside the sandbox only as the
+  bare command `uv run python scripts/measure_retrieval_quality.py ...`, from
+  the main checkout. A redirect (`> log`), `&&`, `cd` or an env prefix breaks
+  the match, and it then fails with "Connection refused". Run it in the
+  background; stdout lands in the harness task log, so copy that to
+  `~/.cache/cementic-phase2/logs/`.
+- **Write limits.** The sandbox cannot write `~/.local/share` (the excluded
+  script can). A `cp` out of it was refused.
+- **Branches and history.** The commit hook refuses non-`claude/*` refs and
+  merge commits, so integrate by rebasing onto a `claude/*` branch. Commit in
+  a clone under `~/.cache/`, then `git fetch <clone> claude/x:claude/x` back.
+  The user fast-forwards `main`.
+- **zsh.** Write `"${t}:..."`, not `$t:c...` (zsh reads `:c` as a modifier).
+- **Tests.** Run them with the main `.venv/bin/python` and
+  `PYTHONPATH=<tree>/src`. Run PG tests bare:
   `uv run pytest -m pg <abs tree>/tests/integration -q -p no:cacheprovider -o pythonpath=<abs tree>/src`.
 
-**Durable artifacts outside the repo** (user-readable, under `~/.cache/`):
-- `cementic-status-timing.py`, `cementic-vacuum.py`, `cementic-autovacuum-check.py`:
-  read-only diagnostics, plus a one-off `VACUUM (ANALYZE)`, from 2026-11-25/26.
-- `cementic-trial/run.sh` is the isolated supervised-trial script; set
-  `CEMENTIC_TRIAL_SRC` to run a clone's code.
-- `cementic-lanes/` holds lane briefs and gate logs from the audit lanes. It is
-  stale; delete it when convenient.
-
 **Resume checks:**
-```bash
-git -C ~/projects/cementic log -1 --oneline main      # expect a73fa70 or later
-git -C ~/projects/cementic branch --no-merged main    # expect nothing
-cementic status && cementic doctor                    # expect workers running, doctor ok
-~/projects/cementic/.venv/bin/python ~/.cache/cementic-autovacuum-check.py   # expect no open transactions
+```
+git -C ~/projects/cementic log -1 --oneline main            # expect bbeb633 or later
+git -C ~/projects/cementic log -1 --oneline claude/wavea-phase2
+sha256sum ~/.local/share/cementic/eval/hard-queries.json    # expect 5724f927...2a5e94f
+ls ~/.cache/cementic-phase2/                                # 4 ranks files, logs/
+cementic status && cementic doctor                          # run bare; expect workers running, doctor ok
 ```
 <!-- session-handoff:end -->
 
