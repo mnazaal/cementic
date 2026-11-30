@@ -332,11 +332,41 @@ class TestAblateOverSeveralCaches:
     reads several caches into one verdict, keeping each file's sets apart."""
 
     @staticmethod
-    def cache(path: Path, n: int, arm_limit: int = 50) -> str:
+    def cache(path: Path, n: int, arm_limit: int = 50, queries: str | None = None) -> str:
         # shipped: l1, v1, v2, g; tie-break: l1, v1, g, v2 -- gold 4 -> 3.
         rec = record(["v1", "v2"], ["l1", "g"], gold="g", shipped_lead="lexical", kind="title")
-        path.write_text(json.dumps({"arm_limit": arm_limit, "records": [asdict(rec)] * n}))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "queries": queries or str(path) + ".q",
+            "arm_limit": arm_limit,
+            "records": [asdict(rec)] * n,
+        }
+        path.write_text(json.dumps(payload))
         return str(path)
+
+    def test_same_named_caches_in_two_folders_stay_two_sets(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        # A stem-only label merged the two files' title sets, so the per-set
+        # loss check read one merged set.
+        from argparse import Namespace
+
+        arms = [self.cache(tmp_path / d / "arms.json", 6) for d in ("ctl", "a3")]
+        assert harness.command_ablate(Namespace(arms=arms, depth=10)) == 0
+        out = capsys.readouterr().out
+        assert "1:arms:title" in out and "2:arms:title" in out
+
+    def test_the_same_query_file_twice_is_refused(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        from argparse import Namespace
+
+        arms = [
+            self.cache(tmp_path / "a.json", 6, queries="same.q"),
+            self.cache(tmp_path / "b.json", 6, queries="same.q"),
+        ]
+        assert harness.command_ablate(Namespace(arms=arms, depth=10)) == 1
+        assert "same.q" in capsys.readouterr().err
 
     def test_two_caches_pool_into_one_a5_verdict(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
@@ -348,7 +378,7 @@ class TestAblateOverSeveralCaches:
         out = capsys.readouterr().out
         # Each cache alone is 6/0, p = 0.031: FAIL. Pooled 12/0 passes.
         assert "A5 rule: PASS -- pooled top-10 better 12 / worse 0" in out
-        assert "control:title" in out and "hard:title" in out
+        assert "1:control:title" in out and "2:hard:title" in out
 
     def test_one_cache_keeps_its_plain_kind_names(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]

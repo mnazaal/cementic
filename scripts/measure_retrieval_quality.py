@@ -2260,11 +2260,21 @@ def command_arms(args: argparse.Namespace) -> int:
 def command_ablate(args: argparse.Namespace) -> int:
     # One cache per query file (`arms -q`); A5's rule pools every set, so
     # several caches are read into one verdict. With more than one, each kind
-    # is prefixed by its cache's stem, so two files' `title` sets stay two.
+    # is labelled `<n>:<cache stem>:<kind>`, numbered by position so two
+    # same-named caches' `title` sets stay two; no query file may come twice.
     caches = [Path(a).expanduser() for a in (args.arms or [DEFAULT_ARMS_CACHE])]
     records: list[ArmRecord] = []
-    for cache in caches:
+    seen_queries: set[str] = set()
+    for n, cache in enumerate(caches, start=1):
         payload = json.loads(cache.read_text())
+        source = payload.get("queries")
+        if len(caches) > 1 and source in seen_queries:
+            print(
+                f"{cache}: query file {source} is already pooled; it would count twice",
+                file=sys.stderr,
+            )
+            return 1
+        seen_queries.add(source)
         # The cached lists are exactly what `search` fuses only at a depth
         # whose per-arm fetch limit is the one they were fetched at.
         if arm_fetch_limit(args.depth) != payload["arm_limit"]:
@@ -2277,7 +2287,7 @@ def command_ablate(args: argparse.Namespace) -> int:
         for r in payload["records"]:
             record = ArmRecord(**r)
             if len(caches) > 1:
-                record = replace(record, kind=f"{cache.stem}:{record.kind}")
+                record = replace(record, kind=f"{n}:{cache.stem}:{record.kind}")
             records.append(record)
     for kind, rows in ablation(records, args.depth).items():
         n = sum(1 for r in records if r.kind == kind)
@@ -3537,23 +3547,43 @@ def command_pair(args: argparse.Namespace) -> int:
 
     `--also BASE VAR` adds another query file's pair: the rule pools every
     query set, and Phase 2 scores two files. With more than one pair, each
-    kind is prefixed by its baseline file's stem, so two files' `title` sets
-    stay two sets. Every file must share the first one's depth and pool.
+    kind is labelled `<n>:<baseline stem>:<kind>`, numbered by position so
+    same-named files in two folders stay two sets. Every file must share the
+    first one's depth and pool, every pair must compare the same two variants,
+    and no query file may be pooled twice.
     """
     pairs = [(args.baseline, args.variant), *(tuple(p) for p in getattr(args, "also", None) or [])]
     paths = [(Path(b).expanduser(), Path(v).expanduser()) for b, v in pairs]
     try:
         first = load_rank_settings(paths[0][0])
+        first_var = load_rank_settings(paths[0][1])
+        seen_queries: set[str] = set()
         for base, var in paths:
-            check_comparable(first, load_rank_settings(base))
-            check_comparable(first, load_rank_settings(var))
+            settings_b, settings_v = load_rank_settings(base), load_rank_settings(var)
+            check_comparable(first, settings_b)
+            check_comparable(first, settings_v)
+            if (settings_b["variant"], settings_v["variant"]) != (
+                first["variant"],
+                first_var["variant"],
+            ):
+                raise ValueError(
+                    f"{base} / {var} compare variant {settings_b['variant']!r} with "
+                    f"{settings_v['variant']!r}; the first pair compares "
+                    f"{first['variant']!r} with {first_var['variant']!r}: one verdict, one variant"
+                )
+            if settings_b["queries"] in seen_queries:
+                raise ValueError(
+                    f"query file {settings_b['queries']} is pooled twice, which would "
+                    "count its queries twice"
+                )
+            seen_queries.add(settings_b["queries"])
     except ValueError as error:
         print(str(error), file=sys.stderr)
         return 1
     pairing: dict[str, dict[str, Any]] = {}
-    for base, var in paths:
+    for n, (base, var) in enumerate(paths, start=1):
         for kind, row in pair_ranks(load_rank_file(base), load_rank_file(var)).items():
-            pairing[f"{base.stem}:{kind}" if len(paths) > 1 else kind] = row
+            pairing[f"{n}:{base.stem}:{kind}" if len(paths) > 1 else kind] = row
     print(format_pairing(pairing))
     if args.json:
         verdict = adoption_verdict(

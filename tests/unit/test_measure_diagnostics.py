@@ -317,24 +317,87 @@ class TestAdoptionRule:
         # both. Each pair alone is 6/0 (p = 0.031, FAIL); pooled 12/0 PASSes.
         from argparse import Namespace
 
-        def write(name: str, rank: int) -> str:
+        def write(name: str, variant: str, queries: str, rank: int) -> str:
             path = tmp_path / f"{name}.json"
-            harness.write_rank_file(
-                path, variant=name, queries=f"{name}.q", depth=50, lexical_pool=2000,
-                records=[record(i, "title", rank) for i in range(6)],
-            )
-            return str(path)
+            return self.ranks(path, variant=variant, queries=queries, rank=rank)
 
         args = Namespace(
-            baseline=write("control-base", 5), variant=write("control-var", 1),
-            also=[[write("hard-base", 5), write("hard-var", 1)]], json=True,
+            baseline=write("control-base", self.S, "c.q", 5),
+            variant=write("control-var", self.V, "c.q", 1),
+            also=[[write("hard-base", self.S, "h.q", 5), write("hard-var", self.V, "h.q", 1)]],
+            json=True,
         )
         assert harness.command_pair(args) == 0
         out = capsys.readouterr().out
         assert out.count("rule: PASS") == 1
         # One set per file, kept apart even though both are called "title".
-        assert "control-base:title" in out and "hard-base:title" in out
+        assert "1:control-base:title" in out and "2:hard-base:title" in out
         assert '"passed": true' in out  # --json carries the verdict
+
+    S, V = "shipped", "scoped-lexical"
+
+    @staticmethod
+    def ranks(path: Path, *, variant: str, queries: str, rank: int) -> str:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        harness.write_rank_file(
+            path, variant=variant, queries=queries, depth=50, lexical_pool=2000,
+            records=[record(i, "title", rank) for i in range(6)],
+        )
+        return str(path)
+
+    def test_same_named_files_in_two_folders_stay_two_sets(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        # ctl/shipped.json and a3/shipped.json: a stem-only label collided and
+        # the second file's title row silently replaced the first's.
+        from argparse import Namespace
+
+        def pair(folder: str) -> list[str]:
+            q, d = f"{folder}/queries.json", tmp_path / folder
+            return [
+                self.ranks(d / "shipped.json", variant=self.S, queries=q, rank=5),
+                self.ranks(d / "scoped.json", variant=self.V, queries=q, rank=1),
+            ]
+
+        (base, var), also = pair("ctl"), pair("a3")
+        args = Namespace(baseline=base, variant=var, also=[also], json=False)
+        assert harness.command_pair(args) == 0
+        out = capsys.readouterr().out
+        assert "better 12 / worse 0" in out and out.count(":title") == 2
+
+    def test_pairs_of_different_variants_are_refused(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        from argparse import Namespace
+
+        args = Namespace(
+            baseline=self.ranks(tmp_path / "a.json", variant=self.S, queries="c.q", rank=5),
+            variant=self.ranks(tmp_path / "b.json", variant=self.V, queries="c.q", rank=1),
+            also=[[
+                self.ranks(tmp_path / "c.json", variant=self.S, queries="h.q", rank=5),
+                self.ranks(tmp_path / "d.json", variant="lexical-tiebreak", queries="h.q", rank=1),
+            ]],
+            json=False,
+        )
+        assert harness.command_pair(args) == 1
+        assert "variant" in capsys.readouterr().err
+
+    def test_the_same_query_file_twice_is_refused(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        # Pooling one file's queries twice doubles its counts.
+        from argparse import Namespace
+
+        def pair(tag: str) -> list[str]:
+            return [
+                self.ranks(tmp_path / f"{tag}b.json", variant=self.S, queries="c.q", rank=5),
+                self.ranks(tmp_path / f"{tag}v.json", variant=self.V, queries="c.q", rank=1),
+            ]
+
+        (base, var), also = pair("1"), pair("2")
+        args = Namespace(baseline=base, variant=var, also=[also], json=False)
+        assert harness.command_pair(args) == 1
+        assert "c.q" in capsys.readouterr().err
 
     def test_pair_refuses_an_extra_pair_scored_at_another_depth(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
