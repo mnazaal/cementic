@@ -15,8 +15,10 @@ queries.
 from __future__ import annotations
 
 import importlib.util
+import json
 import random
 import sys
+from dataclasses import asdict
 from pathlib import Path
 
 import pytest
@@ -750,3 +752,291 @@ class TestFuzzyReport:
         text = harness.format_fuzzy(report, {"phrase-typo": 1}, 10)
         for variant in harness.FUZZY_VARIANTS:
             assert variant in text
+
+
+# --------------------------------------------------------------------------
+# A3: query kinds whose gold is not an exact full-text match
+# --------------------------------------------------------------------------
+
+
+class TestSplitIdentifier:
+    @pytest.mark.parametrize(
+        ("token", "expected"),
+        [
+            ("InstantNGP", "instant ngp"),
+            ("FlashAttention", "flash attention"),
+            ("XMLParser", "xml parser"),
+            ("fooBarBaz", "foo bar baz"),
+            ("snake_case_name", "snake case name"),
+            ("kebab-case-name", "kebab case name"),
+        ],
+    )
+    def test_splits_into_what_a_person_types(self, token: str, expected: str) -> None:
+        assert harness.split_identifier(token) == expected
+
+    @pytest.mark.parametrize("token", ["Kalman", "kalman", "NGP", "GPT4", ""])
+    def test_single_part_tokens_are_not_identifiers(self, token: str) -> None:
+        assert harness.split_identifier(token) is None
+
+
+class TestIdentifierCandidates:
+    def test_finds_camel_and_joined_identifiers_only(self) -> None:
+        chunk = "We train InstantNGP and flash_attn on Kalman data, see well-known work."
+        found = harness.identifier_candidates(chunk)
+        assert "InstantNGP" in found
+        assert "flash_attn" in found
+        assert "Kalman" not in found
+
+    def test_order_is_deterministic_longest_first_then_alphabetical(self) -> None:
+        chunk = "BetaNet AlphaNet LongerIdentifierName"
+        assert harness.identifier_candidates(chunk) == [
+            "LongerIdentifierName",
+            "AlphaNet",
+            "BetaNet",
+        ]
+
+
+class TestCorruptWord:
+    def test_is_deterministic_for_a_seed_and_differs_from_the_word(self) -> None:
+        a = harness.corrupt_word("kalman", random.Random("s:typo-1word:kalman"))
+        b = harness.corrupt_word("kalman", random.Random("s:typo-1word:kalman"))
+        assert a == b
+        assert a is not None and a != "kalman"
+
+    def test_keeps_the_length_within_one_and_the_first_letter(self) -> None:
+        for seed in range(30):
+            damaged = harness.corrupt_word("hochreiter", random.Random(seed))
+            assert damaged is not None
+            assert abs(len(damaged) - len("hochreiter")) <= 1
+            assert damaged[0] == "h"
+            assert damaged != "hochreiter"
+
+    def test_refuses_short_or_non_alphabetic_words(self) -> None:
+        assert harness.corrupt_word("cat", random.Random(0)) is None
+        assert harness.corrupt_word("gpt4o-mini", random.Random(0)) is None
+
+class TestCorruptPhrase:
+    def test_damages_exactly_one_of_two_words(self) -> None:
+        damaged = harness.corrupt_phrase("kalman filter", random.Random(1))
+        assert damaged is not None
+        old, new = "kalman filter".split(), damaged.split()
+        assert len(new) == 2
+        assert sum(a != b for a, b in zip(old, new, strict=True)) == 1
+
+    def test_refuses_when_no_word_is_long_enough(self) -> None:
+        assert harness.corrupt_phrase("a to", random.Random(1)) is None
+
+
+class TestTwoWordCandidates:
+    def test_windows_are_adjacent_word_pairs_without_function_word_edges(self) -> None:
+        pairs = harness.two_word_candidates("The kalman filter converges to the solution.")
+        assert "kalman filter" in pairs
+        assert "The kalman" not in pairs
+        assert "converges to" not in pairs
+
+    def test_does_not_cross_sentences(self) -> None:
+        pairs = harness.two_word_candidates("It ends with kalman. Filter starts here.")
+        assert "kalman Filter" not in pairs
+
+
+class TestNormalizeMangled:
+    def test_joins_a_line_break_hyphen(self) -> None:
+        assert harness.normalize_mangled("max- imizing the likelihood") == "maximizing the likelihood"
+
+    def test_expands_a_ligature(self) -> None:
+        assert harness.normalize_mangled("eﬃcient training") == "efficient training"
+
+    def test_drops_a_soft_hyphen(self) -> None:
+        assert harness.normalize_mangled("ef­ficient training") == "efficient training"
+
+    def test_collapses_whitespace_and_newlines(self) -> None:
+        assert harness.normalize_mangled("plain  words\nhere") == "plain words here"
+
+
+class TestMangledPhraseCandidates:
+    def test_returns_the_raw_span_present_in_the_chunk_and_its_clean_form(self) -> None:
+        chunk = "We study the problem of max- imizing the likelihood under noise."
+        found = harness.mangled_phrase_candidates(chunk)
+        assert found
+        for raw, clean in found:
+            assert raw in chunk  # literally present in the stored text
+            assert clean != raw
+            assert "- " not in clean
+            assert 3 <= len(clean.split()) <= harness.PHRASE_MAX_WORDS
+        assert any(clean == "maximizing the likelihood" for _raw, clean in found)
+
+    def test_ligature_and_soft_hyphen_chunks_are_found(self) -> None:
+        chunk = "A method for eﬃcient gradient estimation. Also ef­ficient sampling works."
+        cleans = {clean for _raw, clean in harness.mangled_phrase_candidates(chunk)}
+        assert "efficient gradient estimation" in cleans
+        assert "efficient sampling works" in cleans
+
+    def test_ordinary_text_yields_nothing(self) -> None:
+        chunk = "A perfectly ordinary sentence about kalman filtering of noisy signals."
+        assert harness.mangled_phrase_candidates(chunk) == []
+
+    def test_a_real_compound_with_a_function_word_is_not_joined(self) -> None:
+        chunk = "Both pre- and post-training stages matter for the final result here."
+        assert harness.mangled_phrase_candidates(chunk) == []
+
+    def test_clean_phrase_has_no_function_word_edge(self) -> None:
+        chunk = "of max- imizing the likelihood of"
+        for _raw, clean in harness.mangled_phrase_candidates(chunk):
+            words = clean.split()
+            assert not harness.has_function_word_edge(words)
+
+    def test_raw_span_with_a_newline_is_still_literal(self) -> None:
+        chunk = "we are func-\ntion approximation methods today"
+        found = harness.mangled_phrase_candidates(chunk)
+        assert found
+        assert all(raw in chunk for raw, _clean in found)
+
+
+class TestTitleVariants:
+    def test_drop_removes_one_interior_word(self) -> None:
+        title = "attention is all you need"
+        dropped = harness.drop_title_word(title, random.Random(0))
+        assert dropped is not None
+        assert len(dropped.split()) == 4
+        assert dropped.split()[0] == "attention" and dropped.split()[-1] == "need"
+
+    def test_swap_keeps_the_words_and_changes_the_order(self) -> None:
+        title = "deep residual learning for image recognition"
+        swapped = harness.swap_title_words(title, random.Random(0))
+        assert swapped is not None and swapped != title
+        assert sorted(swapped.split()) == sorted(title.split())
+
+    def test_short_titles_are_refused(self) -> None:
+        assert harness.drop_title_word("two words", random.Random(0)) is None
+        assert harness.swap_title_words("a b", random.Random(0)) is None
+
+    def test_derived_queries_keep_the_gold_and_are_seeded_per_title(self) -> None:
+        titles = [
+            harness.Query("attention is all you need", "a.pdf", "title"),
+            harness.Query("deep residual learning for image recognition", "b.pdf", "title"),
+            harness.Query("kalman", "c.pdf", "rare-token"),
+        ]
+        first = harness.title_variant_queries(titles, 5)
+        again = harness.title_variant_queries(list(reversed(titles)), 5)
+        assert sorted(map(str, first)) == sorted(map(str, again))
+        assert {q.kind for q in first} == {"title-dropped", "title-reordered"}
+        assert {q.gold for q in first} <= {"a.pdf", "b.pdf"}
+
+
+class TestParaphraseFiles:
+    def titles(self) -> list["harness.Query"]:
+        return [
+            harness.Query("attention is all you need", "2017-attention.pdf", "title"),
+            harness.Query("deep residual learning for images", "2015-resnet.pdf", "title"),
+        ]
+
+    def test_titles_file_has_ids_and_titles_but_no_gold(self) -> None:
+        titles_payload, key = harness.paraphrase_files(self.titles())
+        blob = json.dumps(titles_payload)
+        assert "2017-attention.pdf" not in blob and "pdf" not in blob
+        assert [set(item) for item in titles_payload["items"]] == [{"id", "title"}] * 2
+        assert {i["title"] for i in titles_payload["items"]} == {
+            "attention is all you need",
+            "deep residual learning for images",
+        }
+        assert set(key) == {i["id"] for i in titles_payload["items"]}
+        assert set(key.values()) == {"2017-attention.pdf", "2015-resnet.pdf"}
+
+    def test_ids_are_stable_and_not_derived_from_the_gold(self) -> None:
+        a, _ = harness.paraphrase_files(self.titles())
+        b, _ = harness.paraphrase_files(self.titles())
+        assert a == b
+        assert all(i["id"].startswith("para-") for i in a["items"])
+
+    def test_round_trip_keys_each_paraphrase_to_its_gold(self) -> None:
+        titles_payload, key = harness.paraphrase_files(self.titles())
+        ids = [i["id"] for i in titles_payload["items"]]
+        answers = {
+            "items": [
+                {"id": ids[0], "paraphrase": "a transformer design built on self-attention"},
+                {"id": ids[1], "paraphrase": "learning image features with skip connections"},
+            ]
+        }
+        queries, problems = harness.paraphrase_queries(key, titles_payload, answers)
+        assert problems == []
+        assert [(q.kind, q.gold) for q in queries] == [
+            ("paraphrase", "2017-attention.pdf"),
+            ("paraphrase", "2015-resnet.pdf"),
+        ]
+        assert queries[0].query == "a transformer design built on self-attention"
+
+    def test_rejects_unknown_ids_blanks_and_copied_titles(self) -> None:
+        titles_payload, key = harness.paraphrase_files(self.titles())
+        ids = [i["id"] for i in titles_payload["items"]]
+        answers = [
+            {"id": ids[0], "paraphrase": "  Attention is all you need "},
+            {"id": ids[1], "paraphrase": "   "},
+            {"id": "para-9999", "paraphrase": "something else"},
+        ]
+        queries, problems = harness.paraphrase_queries(key, titles_payload, answers)
+        assert queries == []
+        assert len(problems) == 3
+
+    def test_accepts_a_bare_id_to_text_mapping(self) -> None:
+        titles_payload, key = harness.paraphrase_files(self.titles())
+        ids = [i["id"] for i in titles_payload["items"]]
+        queries, problems = harness.paraphrase_queries(
+            key, titles_payload, {ids[0]: "self attention only networks"}
+        )
+        assert problems == [] and len(queries) == 1
+
+
+class TestHardKinds:
+    def test_new_kinds_flow_through_ablation_without_a_kind_list(self) -> None:
+        records = [
+            harness.ArmRecord(
+                query="q",
+                gold="g.pdf",
+                kind=kind,
+                vector=["g.pdf"],
+                lexical=[],
+                shipped_lead="vector",
+            )
+            for kind in harness.HARD_KINDS
+        ]
+        out = harness.ablation(records, 10)
+        assert set(out) == set(harness.HARD_KINDS)
+        for rows in out.values():
+            assert "vector_only" in rows and "lexical_only" in rows
+
+    def test_a_query_file_with_new_kinds_loads_as_queries(self) -> None:
+        payload = {
+            "collection": "papers",
+            "queries": [asdict(harness.Query("q", "g.pdf", k)) for k in harness.HARD_KINDS],
+        }
+        assert [harness.Query(**q).kind for q in payload["queries"]] == list(harness.HARD_KINDS)
+
+    def test_default_output_is_outside_the_repo_and_never_the_control(self) -> None:
+        path = harness.default_output(("identifier-split",))
+        assert "/.local/share/cementic/eval/" in str(path)
+        assert harness.default_output(("rare-token", "title", "phrase")) == Path(
+            "eval/queries.json"
+        )
+        with pytest.raises(ValueError):
+            harness.check_output_path(Path("eval/queries.json"), ("typo-1word",))
+        harness.check_output_path(Path("eval/queries.json"), ("rare-token", "title"))
+
+    def test_kinds_argument_expands_hard_and_rejects_unknown(self) -> None:
+        assert "typo-2word" in harness.parse_kinds("hard")
+        assert harness.parse_kinds("title,phrase") == ("title", "phrase")
+        with pytest.raises(ValueError):
+            harness.parse_kinds("nonsense")
+
+
+class TestWriteQuerySet:
+    def test_sha_and_counts_are_reported_and_the_file_is_reproducible(self, tmp_path: Path) -> None:
+        queries = [
+            harness.Query("a b", "g.pdf", "typo-2word"),
+            harness.Query("c", "h.pdf", "typo-1word"),
+        ]
+        one = harness.write_query_set(tmp_path / "one.json", "papers", 7, queries)
+        two = harness.write_query_set(tmp_path / "two.json", "papers", 7, queries)
+        assert one["sha256"] == two["sha256"]
+        assert one["counts"] == {"typo-1word": 1, "typo-2word": 1}
+        assert one["seed"] == 7
+        assert json.loads((tmp_path / "one.json").read_text())["seed"] == 7

@@ -85,6 +85,7 @@ import re
 import subprocess
 import sys
 import time
+import unicodedata
 import urllib.request
 from collections.abc import Callable, Iterator
 from dataclasses import asdict, dataclass
@@ -200,6 +201,27 @@ TYPO_MIN_WORD = 4
 #: command can drop and regenerate its own output: running it twice must not
 #: perturb the perturbations.
 PERTURBED_KINDS = ("phrase-reordered", "phrase-dropped", "phrase-typo")
+
+#: Kinds `build` drew before A3: gold is an exact full-text match by construction.
+LEGACY_KINDS = ("rare-token", "title", "phrase")
+
+#: A3 kinds, whose gold is NOT an exact full-text match of the query. `paraphrase`
+#: is never drawn here: `build` writes the titles-only input for the blind agent
+#: and `paraphrase` reads its answers back.
+HARD_KINDS = (
+    "identifier-split",
+    "typo-1word",
+    "typo-2word",
+    "phrase-unmatchable",
+    "title-dropped",
+    "title-reordered",
+    "paraphrase",
+)
+BUILD_KINDS = LEGACY_KINDS + HARD_KINDS
+
+#: Default home of the A3 sets: outside the repo, which is public
+#: (decision 2026-11-26, "Outside the repo").
+HARD_OUT_DIR = "~/.local/share/cementic/eval"
 
 
 #: Where `arms` caches candidate lists. Outside the repo on purpose: it holds
@@ -565,6 +587,343 @@ def perturbed_queries(queries: list[Query]) -> list[Query]:
             if perturbed is not None and perturbed != query.query:
                 out.append(Query(query=perturbed, gold=query.gold, kind=kind))
     return out
+
+
+# --------------------------------------------------------------------------
+# A3 pure functions: kinds whose gold is not an exact full-text match
+# --------------------------------------------------------------------------
+
+#: Camel-case, acronym and separator boundaries inside one identifier. The
+#: acronym rule splits `XMLParser` into `XML` + `Parser`, not `XMLP` + `arser`.
+IDENTIFIER_BOUNDARY_RE = re.compile(r"[-_]|(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
+IDENTIFIER_TOKEN_RE = re.compile(r"[A-Za-z][A-Za-z0-9]*(?:[_-][A-Za-z0-9]+)*")
+CAMEL_BOUNDARY_RE = re.compile(r"[a-z0-9][A-Z]|[A-Z][A-Z][a-z]")
+
+
+def split_identifier(token: str) -> str | None:
+    """What a person types for an identifier: `InstantNGP` -> `instant ngp` (pure).
+
+    None when the token has one part, which is the case where the typed form
+    and the identifier are the same word and there is nothing to measure.
+    """
+    parts = [p for p in IDENTIFIER_BOUNDARY_RE.split(token) if p]
+    if len(parts) < 2:
+        return None
+    return " ".join(p.lower() for p in parts)
+
+
+def identifier_candidates(chunk: str) -> list[str]:
+    """Identifier-shaped tokens in a chunk, longest first then alphabetical (pure).
+
+    Camel-case and underscore-joined tokens qualify; a hyphenated token only
+    when it carries a capital or a digit (`T5-base`), because `well-known` is
+    a word. The order is explicit: iterating a set varies with the process's
+    hash seed, and the build must be reproducible.
+    """
+    found: set[str] = set()
+    for token in IDENTIFIER_TOKEN_RE.findall(chunk):
+        if split_identifier(token) is None:
+            continue
+        camel = bool(CAMEL_BOUNDARY_RE.search(token))
+        hyphen_id = "-" in token and any(c.isupper() or c.isdigit() for c in token)
+        if camel or "_" in token or hyphen_id:
+            found.add(token)
+    return sorted(found, key=lambda t: (-len(t), t))
+
+
+def corrupt_word(word: str, rng: random.Random) -> str | None:
+    """One typo in an alphabetic word, first letter kept (pure given `rng`).
+
+    The three slips people make: swap two neighbours, drop a letter, double a
+    letter. All three leave the stemmed lexeme different from the original, so
+    the full-text arm cannot match it. None if the word is too short or not
+    alphabetic.
+    """
+    if len(word) < TYPO_MIN_WORD or not word.isalpha():
+        return None
+    options: set[str] = set()
+    for j in range(1, len(word) - 1):
+        if word[j] != word[j + 1]:
+            options.add(word[:j] + word[j + 1] + word[j] + word[j + 2 :])
+        options.add(word[:j] + word[j + 1 :])
+        options.add(word[:j] + word[j] + word[j:])
+    options.discard(word)
+    if not options:
+        return None
+    return rng.choice(sorted(options))
+
+
+def corrupt_phrase(phrase: str, rng: random.Random) -> str | None:
+    """Corrupt one word of a short phrase, chosen by `rng` (pure given `rng`)."""
+    words = phrase.split()
+    eligible = [i for i, w in enumerate(words) if len(w) >= TYPO_MIN_WORD and w.isalpha()]
+    rng.shuffle(eligible)
+    for i in eligible:
+        damaged = corrupt_word(words[i], rng)
+        if damaged is not None:
+            return " ".join(words[:i] + [damaged] + words[i + 1 :])
+    return None
+
+
+def two_word_candidates(chunk: str) -> list[str]:
+    """Adjacent word pairs inside one sentence, longest first (pure).
+
+    Same edge rule as `phrase_candidates`: a pair that begins or ends on a
+    function word is a fragment. Longer pairs first because long words are the
+    rare ones, and a pair has to be a known item to be used.
+    """
+    seen: set[str] = set()
+    for sentence in re.split(r"(?<=[.!?])\s+", chunk):
+        words = re.findall(r"[A-Za-z][A-Za-z-]*", sentence)
+        for a, b in zip(words, words[1:], strict=False):
+            if not has_function_word_edge([a, b]):
+                seen.add(f"{a} {b}")
+    return sorted(seen, key=lambda p: (-len(p), p))
+
+
+#: Characters whose presence in stored text defeats the text configuration:
+#: the soft hyphen, and the Latin ligature block (ff, fi, fl, ffi, ffl, ft, st).
+SOFT_HYPHEN = "­"
+LIGATURES = "".join(chr(c) for c in range(0xFB00, 0xFB07))
+#: SQL-side prefilter for `mangled_phrase_candidates`: a soft hyphen, a
+#: ligature, or a letter-hyphen-space-letter line-break shape. Only narrows the
+#: chunks read; the Python detector decides.
+MANGLE_SQL_RE = f"[{SOFT_HYPHEN}{LIGATURES}]|[[:alpha:]]-[[:space:]]+[[:alpha:]]"
+
+
+def normalize_mangled(raw: str) -> str:
+    """The text a person would type for a span the extractor mangled (pure).
+
+    Soft hyphens deleted, ligatures expanded (NFKC), line-break hyphens joined
+    by `dehyphenate` (which leaves real compounds alone), whitespace collapsed.
+    """
+    cleaned = unicodedata.normalize("NFKC", raw.replace(SOFT_HYPHEN, ""))
+    return " ".join(dehyphenate(cleaned).split())
+
+
+def mangled_phrase_candidates(chunk: str) -> list[tuple[str, str]]:
+    """(raw span, clean phrase) pairs where the stored text is mangled (pure).
+
+    The raw span is a literal substring of the chunk, newlines and all. The
+    clean phrase is what a person types for it. A window qualifies when the
+    clean form differs from the raw one beyond whitespace, is 3-6 plain words,
+    and does not begin or end on a function word. Whether the text
+    configuration then fails to match it is a database question, not decided
+    here. Trailing sentence punctuation on the last word is left out of the span.
+    """
+    tokens = list(re.finditer(r"\S+", chunk))
+    out: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for size in range(PHRASE_MAX_WORDS + 2, PHRASE_MIN_WORDS - 1, -1):
+        for start in range(len(tokens) - size + 1):
+            last = tokens[start + size - 1]
+            trimmed = last.group().rstrip(".,;:!?)")
+            end = last.start() + len(trimmed)
+            raw = chunk[tokens[start].start() : end]
+            clean = normalize_mangled(raw)
+            if clean == " ".join(raw.split()) or clean in seen:
+                continue
+            words = clean.split()
+            if not PHRASE_MIN_WORDS <= len(words) <= PHRASE_MAX_WORDS:
+                continue
+            if not all(re.fullmatch(r"[A-Za-z][A-Za-z-]*", w) for w in words):
+                continue
+            if has_function_word_edge(words):
+                continue
+            seen.add(clean)
+            out.append((raw, clean))
+    return out
+
+
+def drop_title_word(title: str, rng: random.Random) -> str | None:
+    """Delete one interior word of a title, content words preferred (pure given `rng`).
+
+    The edge words stay: a title is often remembered by how it starts and ends.
+    Unlike `drop_interior_word` there is no function-word edge rule, because
+    titles legitimately begin with "A" or "The".
+    """
+    words = title.split()
+    if len(words) < 4:
+        return None
+    interior = list(range(1, len(words) - 1))
+    content = [i for i in interior if words[i].lower() not in FUNCTION_WORDS]
+    pool = content or interior
+    i = rng.choice(pool)
+    return " ".join(words[:i] + words[i + 1 :])
+
+
+def swap_title_words(title: str, rng: random.Random) -> str | None:
+    """Swap one adjacent pair of different words in a title (pure given `rng`)."""
+    words = title.split()
+    if len(words) < 3:
+        return None
+    positions = [i for i in range(len(words) - 1) if words[i] != words[i + 1]]
+    if not positions:
+        return None
+    i = rng.choice(positions)
+    swapped = list(words)
+    swapped[i], swapped[i + 1] = swapped[i + 1], swapped[i]
+    return " ".join(swapped)
+
+
+TITLE_VARIANTS = {"title-dropped": drop_title_word, "title-reordered": swap_title_words}
+
+
+def title_variant_queries(queries: list[Query], seed: int) -> list[Query]:
+    """Rule-based variants of the `title` queries, same gold (pure).
+
+    Seeded per source title, so the output does not depend on visit order.
+    """
+    out: list[Query] = []
+    for kind, variant in TITLE_VARIANTS.items():
+        for query in queries:
+            if query.kind != "title":
+                continue
+            rng = random.Random(f"{seed}:{kind}:{query.query}")
+            changed = variant(query.query, rng)
+            if changed is not None and changed != query.query:
+                out.append(Query(query=changed, gold=query.gold, kind=kind))
+    return out
+
+
+PARAPHRASE_INSTRUCTIONS = (
+    "For each item, write ONE paraphrase of the title: the words a person would "
+    "type into a search box to find this paper from memory. Do not copy the title's "
+    "words where a synonym exists. Use no other source. Reply as JSON: "
+    '{"items": [{"id": "...", "paraphrase": "..."}]}.'
+)
+
+
+def paraphrase_files(
+    titles: list[Query],
+) -> tuple[dict[str, Any], dict[str, str]]:
+    """(titles-only input for the blind agent, id -> gold key) (pure).
+
+    The input carries an id and a title and nothing else: no gold, no path, no
+    paper text. The key stays out of the agent's reach and maps ids back.
+    """
+    items = []
+    key: dict[str, str] = {}
+    for i, query in enumerate(titles, start=1):
+        ident = f"para-{i:04d}"
+        items.append({"id": ident, "title": query.query})
+        key[ident] = query.gold
+    return {"instructions": PARAPHRASE_INSTRUCTIONS, "items": items}, key
+
+
+def paraphrase_queries(
+    key: dict[str, str], titles_payload: dict[str, Any], answers: Any
+) -> tuple[list[Query], list[str]]:
+    """Read a paraphrase file back into queries keyed to their gold (pure).
+
+    `answers` is `{"items": [{"id", "paraphrase"}]}`, a bare list of those, or
+    an `{id: text}` mapping. Rejected, with a reason: an unknown id, a blank
+    paraphrase, a repeated id, and one that is the title again once case and
+    spacing are ignored (that is a copy, not a paraphrase). Ids with no answer
+    are not problems; the caller reports the count.
+    """
+    if isinstance(answers, dict) and "items" in answers:
+        answers = answers["items"]
+    if isinstance(answers, dict):
+        entries = [{"id": k, "paraphrase": v} for k, v in answers.items()]
+    else:
+        entries = list(answers)
+    titles = {i["id"]: i["title"] for i in titles_payload["items"]}
+
+    def norm(value: str) -> str:
+        return " ".join(value.lower().split())
+
+    accepted: dict[str, str] = {}
+    problems: list[str] = []
+    for entry in entries:
+        ident = str(entry.get("id"))
+        text_value = str(entry.get("paraphrase") or "").strip()
+        if ident not in key:
+            problems.append(f"{ident}: unknown id")
+        elif ident in accepted:
+            problems.append(f"{ident}: repeated id")
+        elif not text_value:
+            problems.append(f"{ident}: blank paraphrase")
+        elif norm(text_value) == norm(titles.get(ident, "")):
+            problems.append(f"{ident}: paraphrase is the title")
+        else:
+            accepted[ident] = text_value
+    queries = [
+        Query(query=accepted[i], gold=key[i], kind="paraphrase") for i in sorted(accepted)
+    ]
+    return queries, problems
+
+
+def parse_kinds(spec: str) -> tuple[str, ...]:
+    """Kinds a `build` run draws, from a comma list; `hard` expands (pure)."""
+    kinds: list[str] = []
+    for name in (s.strip() for s in spec.split(",") if s.strip()):
+        group = ("title", *HARD_KINDS) if name == "hard" else (name,)
+        for kind in group:
+            if kind not in BUILD_KINDS:
+                raise ValueError(f"unknown kind {kind!r}; expected one of {BUILD_KINDS} or 'hard'")
+            if kind not in kinds:
+                kinds.append(kind)
+    return tuple(kinds)
+
+
+def default_output(kinds: tuple[str, ...]) -> Path:
+    """Where a build writes by default (pure).
+
+    The legacy kinds keep the checked-in control path. Anything new goes outside
+    the repo (decision 2026-11-26, "Outside the repo").
+    """
+    if all(k in LEGACY_KINDS for k in kinds):
+        return Path("eval/queries.json")
+    return Path(HARD_OUT_DIR).expanduser() / "hard-queries.json"
+
+
+def check_output_path(path: Path, kinds: tuple[str, ...]) -> None:
+    """Refuse to put new kinds in the control file (pure apart from path resolution)."""
+    if all(k in LEGACY_KINDS for k in kinds):
+        return
+    controls = {
+        Path("eval/queries.json").resolve(),
+        (Path(__file__).resolve().parents[1] / "eval" / "queries.json"),
+    }
+    if path.resolve() in controls:
+        raise ValueError(
+            "eval/queries.json is the control for every historical number; "
+            "write new kinds elsewhere (default: ~/.local/share/cementic/eval/)"
+        )
+
+
+def write_query_set(
+    path: Path,
+    collection: str,
+    seed: int,
+    queries: list[Query],
+    extra: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Write a query file and return its SHA-256, seed and per-kind counts."""
+    payload: dict[str, Any] = {
+        "collection": collection,
+        "seed": seed,
+        "depth": DEFAULT_DEPTH,
+        "queries": [asdict(q) for q in queries],
+        **(extra or {}),
+    }
+    return dump_query_payload(path, payload)
+
+
+def dump_query_payload(path: Path, payload: dict[str, Any]) -> dict[str, Any]:
+    """Write `payload` as the harness's canonical JSON; report what was written."""
+    body = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(body)
+    counts: dict[str, int] = {}
+    for q in payload["queries"]:
+        counts[q["kind"]] = counts.get(q["kind"], 0) + 1
+    return {
+        "sha256": hashlib.sha256(body.encode()).hexdigest(),
+        "seed": payload.get("seed"),
+        "counts": dict(sorted(counts.items())),
+    }
 
 
 def format_table(
