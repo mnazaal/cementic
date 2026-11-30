@@ -94,7 +94,7 @@ import time
 import unicodedata
 import urllib.request
 from collections.abc import Callable, Iterator
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -2258,17 +2258,27 @@ def command_arms(args: argparse.Namespace) -> int:
 
 
 def command_ablate(args: argparse.Namespace) -> int:
-    payload = json.loads(Path(args.arms).expanduser().read_text())
-    # The cached lists are exactly what `search` fuses only at a depth whose
-    # per-arm fetch limit is the one they were fetched at.
-    if arm_fetch_limit(args.depth) != payload["arm_limit"]:
-        print(
-            f"depth {args.depth} fetches {arm_fetch_limit(args.depth)} per arm; "
-            f"the cache holds {payload['arm_limit']}. Re-run `arms` for this depth.",
-            file=sys.stderr,
-        )
-        return 1
-    records = [ArmRecord(**r) for r in payload["records"]]
+    # One cache per query file (`arms -q`); A5's rule pools every set, so
+    # several caches are read into one verdict. With more than one, each kind
+    # is prefixed by its cache's stem, so two files' `title` sets stay two.
+    caches = [Path(a).expanduser() for a in (args.arms or [DEFAULT_ARMS_CACHE])]
+    records: list[ArmRecord] = []
+    for cache in caches:
+        payload = json.loads(cache.read_text())
+        # The cached lists are exactly what `search` fuses only at a depth
+        # whose per-arm fetch limit is the one they were fetched at.
+        if arm_fetch_limit(args.depth) != payload["arm_limit"]:
+            print(
+                f"{cache}: depth {args.depth} fetches {arm_fetch_limit(args.depth)} per arm; "
+                f"the cache holds {payload['arm_limit']}. Re-run `arms` for this depth.",
+                file=sys.stderr,
+            )
+            return 1
+        for r in payload["records"]:
+            record = ArmRecord(**r)
+            if len(caches) > 1:
+                record = replace(record, kind=f"{cache.stem}:{record.kind}")
+            records.append(record)
     for kind, rows in ablation(records, args.depth).items():
         n = sum(1 for r in records if r.kind == kind)
         print(format_ablation(kind, rows, n, args.depth))
@@ -3216,6 +3226,12 @@ def check_comparable(baseline: dict[str, Any], variant: dict[str, Any]) -> None:
     A file with no recorded pool predates the field, so nothing says the two
     pools agree: refused too, rather than assumed equal.
     """
+    depth = baseline.get("depth")
+    if isinstance(depth, int) and depth < RULE_CUTOFF:
+        raise ValueError(
+            f"the ranks were scored at depth {depth}, below the rule's top-{RULE_CUTOFF}: "
+            f"a gold at ranks {depth + 1}-{RULE_CUTOFF} reads as UNRANKED; re-score deeper"
+        )
     for key in COMPARABLE_SETTINGS:
         if baseline.get(key) is None or baseline.get(key) != variant.get(key):
             raise ValueError(
@@ -3517,17 +3533,33 @@ def command_explain(args: argparse.Namespace) -> int:
 
 
 def command_pair(args: argparse.Namespace) -> int:
-    """Pair two per-query ranks files, per kind (shell over `pair_ranks`)."""
-    baseline, variant = Path(args.baseline).expanduser(), Path(args.variant).expanduser()
+    """Pair ranks files, per kind, into one verdict (shell over `pair_ranks`).
+
+    `--also BASE VAR` adds another query file's pair: the rule pools every
+    query set, and Phase 2 scores two files. With more than one pair, each
+    kind is prefixed by its baseline file's stem, so two files' `title` sets
+    stay two sets. Every file must share the first one's depth and pool.
+    """
+    pairs = [(args.baseline, args.variant), *(tuple(p) for p in getattr(args, "also", None) or [])]
+    paths = [(Path(b).expanduser(), Path(v).expanduser()) for b, v in pairs]
     try:
-        check_comparable(load_rank_settings(baseline), load_rank_settings(variant))
+        first = load_rank_settings(paths[0][0])
+        for base, var in paths:
+            check_comparable(first, load_rank_settings(base))
+            check_comparable(first, load_rank_settings(var))
     except ValueError as error:
         print(str(error), file=sys.stderr)
         return 1
-    pairing = pair_ranks(load_rank_file(baseline), load_rank_file(variant))
+    pairing: dict[str, dict[str, Any]] = {}
+    for base, var in paths:
+        for kind, row in pair_ranks(load_rank_file(base), load_rank_file(var)).items():
+            pairing[f"{base.stem}:{kind}" if len(paths) > 1 else kind] = row
     print(format_pairing(pairing))
     if args.json:
-        print(json.dumps(pairing, indent=2, sort_keys=True))
+        verdict = adoption_verdict(
+            {kind: (r["better_top10"], r["worse_top10"]) for kind, r in pairing.items()}
+        )
+        print(json.dumps({"kinds": pairing, "verdict": verdict}, indent=2, sort_keys=True))
     return 0
 
 
@@ -3631,6 +3663,13 @@ def main() -> int:
     pair = sub.add_parser("pair", help="paired sign test of two `score --ranks-out` files")
     pair.add_argument("baseline", help="ranks file of the shipped path")
     pair.add_argument("variant", help="ranks file of the variant")
+    pair.add_argument(
+        "--also",
+        nargs=2,
+        action="append",
+        metavar=("BASELINE", "VARIANT"),
+        help="another query file's ranks pair, pooled into the same verdict (repeatable)",
+    )
     pair.add_argument("--json", action="store_true", help="also emit machine-readable counts")
     pair.set_defaults(func=command_pair)
 
@@ -3640,7 +3679,14 @@ def main() -> int:
     arms.set_defaults(func=command_arms)
 
     ablate = sub.add_parser("ablate", help="score rank-1 policies against the arms cache")
-    ablate.add_argument("-a", "--arms", default=DEFAULT_ARMS_CACHE)
+    ablate.add_argument(
+        "-a",
+        "--arms",
+        action="append",
+        default=None,
+        help=f"an arms cache (default {DEFAULT_ARMS_CACHE}); repeat to pool several "
+        "query files into one A5 verdict",
+    )
     ablate.add_argument(
         "--depth",
         type=int,

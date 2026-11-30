@@ -297,6 +297,65 @@ class TestAdoptionRule:
         verdict = harness.adoption_verdict({"a": (0, 20)})
         assert verdict["p"] < 0.01 and not verdict["passed"]
 
+    def test_the_verdict_reads_top_ten_not_any_rank(self) -> None:
+        # Twelve queries all move 30 -> 20: any-rank 12/0 (p < 0.001), top-10 0/0.
+        pairing = harness.pair_ranks(
+            [record(i, "k", 30) for i in range(12)], [record(i, "k", 20) for i in range(12)]
+        )
+        assert pairing["k"]["better"] == 12
+        assert "rule: FAIL" in harness.format_pairing(pairing)
+
+    def test_ranks_scored_shallower_than_the_cutoff_are_refused(self) -> None:
+        shallow = {"variant": "v", "queries": "q", "depth": 5, "lexical_pool": 2000}
+        with pytest.raises(ValueError, match="depth"):
+            harness.check_comparable(shallow, {**shallow, "variant": "w"})
+
+    def test_pair_pools_every_file_pair_into_one_verdict(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        # Phase 2 scores two query files; "pooled over every query set" spans
+        # both. Each pair alone is 6/0 (p = 0.031, FAIL); pooled 12/0 PASSes.
+        from argparse import Namespace
+
+        def write(name: str, rank: int) -> str:
+            path = tmp_path / f"{name}.json"
+            harness.write_rank_file(
+                path, variant=name, queries=f"{name}.q", depth=50, lexical_pool=2000,
+                records=[record(i, "title", rank) for i in range(6)],
+            )
+            return str(path)
+
+        args = Namespace(
+            baseline=write("control-base", 5), variant=write("control-var", 1),
+            also=[[write("hard-base", 5), write("hard-var", 1)]], json=True,
+        )
+        assert harness.command_pair(args) == 0
+        out = capsys.readouterr().out
+        assert out.count("rule: PASS") == 1
+        # One set per file, kept apart even though both are called "title".
+        assert "control-base:title" in out and "hard-base:title" in out
+        assert '"passed": true' in out  # --json carries the verdict
+
+    def test_pair_refuses_an_extra_pair_scored_at_another_depth(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        from argparse import Namespace
+
+        def write(name: str, depth: int) -> str:
+            path = tmp_path / f"{name}.json"
+            harness.write_rank_file(
+                path, variant=name, queries="q", depth=depth, lexical_pool=2000,
+                records=[record(0, "k", 1)],
+            )
+            return str(path)
+
+        args = Namespace(
+            baseline=write("a", 50), variant=write("b", 50),
+            also=[[write("c", 20), write("d", 20)]], json=False,
+        )
+        assert harness.command_pair(args) == 1
+        assert "depth" in capsys.readouterr().err
+
     def test_pair_prints_the_verdict(self, capsys: pytest.CaptureFixture[str]) -> None:
         text = harness.format_pairing(
             harness.pair_ranks([record(0, "k", 5)], [record(0, "k", 1)])

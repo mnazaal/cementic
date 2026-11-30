@@ -327,6 +327,58 @@ class TestLeadTiebreak:
         )
 
 
+class TestAblateOverSeveralCaches:
+    """`arms` caches one query file; A5's rule pools every set, so `ablate`
+    reads several caches into one verdict, keeping each file's sets apart."""
+
+    @staticmethod
+    def cache(path: Path, n: int, arm_limit: int = 50) -> str:
+        # shipped: l1, v1, v2, g; tie-break: l1, v1, g, v2 -- gold 4 -> 3.
+        rec = record(["v1", "v2"], ["l1", "g"], gold="g", shipped_lead="lexical", kind="title")
+        path.write_text(json.dumps({"arm_limit": arm_limit, "records": [asdict(rec)] * n}))
+        return str(path)
+
+    def test_two_caches_pool_into_one_a5_verdict(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        from argparse import Namespace
+
+        arms = [self.cache(tmp_path / "control.json", 6), self.cache(tmp_path / "hard.json", 6)]
+        assert harness.command_ablate(Namespace(arms=arms, depth=10)) == 0
+        out = capsys.readouterr().out
+        # Each cache alone is 6/0, p = 0.031: FAIL. Pooled 12/0 passes.
+        assert "A5 rule: PASS -- pooled top-10 better 12 / worse 0" in out
+        assert "control:title" in out and "hard:title" in out
+
+    def test_one_cache_keeps_its_plain_kind_names(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        from argparse import Namespace
+
+        arms = [self.cache(tmp_path / "control.json", 6)]
+        assert harness.command_ablate(Namespace(arms=arms, depth=10)) == 0
+        out = capsys.readouterr().out
+        assert "A5 rule: FAIL" in out and "\ntitle" in out and "control:title" not in out
+
+    def test_a_cache_fetched_at_another_limit_is_refused(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        from argparse import Namespace
+
+        arms = [self.cache(tmp_path / "a.json", 6), self.cache(tmp_path / "b.json", 6, 20)]
+        assert harness.command_ablate(Namespace(arms=arms, depth=10)) == 1
+        assert "b.json" in capsys.readouterr().err
+
+    def test_the_verdict_is_withheld_at_another_depth(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        from argparse import Namespace
+
+        arms = [self.cache(tmp_path / "control.json", 6)]
+        assert harness.command_ablate(Namespace(arms=arms, depth=20)) == 0
+        assert "A5 rule not read" in capsys.readouterr().out
+
+
 class TestTiebreakComparison:
     def test_pairs_each_tiebreak_policy_with_its_untied_counterpart(self) -> None:
         # shipped: l1, v1, v2, g.  tie-break: l1, v1, g, v2 -- gold 4 -> 3.
