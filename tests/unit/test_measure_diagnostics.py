@@ -1,0 +1,356 @@
+"""Wave A diagnostics in scripts/measure_retrieval_quality.py: pure halves only.
+
+The read-only guard, `ties`, `explain` and the `score` variants are thin shells
+over the functions tested here; the shells are exercised against Postgres in
+tests/integration/test_measure_diagnostics_pg.py.
+
+Fixtures are synthetic text. The repository is public and the query files that
+produce the real numbers live outside it.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import sys
+from pathlib import Path
+
+import pytest
+from sqlalchemy.engine import make_url
+
+from cementic.vector_store import lexical_sql
+
+_PATH = Path(__file__).resolve().parents[2] / "scripts" / "measure_retrieval_quality.py"
+_spec = importlib.util.spec_from_file_location("measure_diagnostics_under_test", _PATH)
+assert _spec is not None and _spec.loader is not None
+harness = importlib.util.module_from_spec(_spec)
+sys.modules[_spec.name] = harness
+_spec.loader.exec_module(harness)
+
+CFG = "english"
+
+
+class TestReadOnlyUrl:
+    def test_adds_the_read_only_session_option(self) -> None:
+        url = harness.read_only_url(make_url("postgresql+psycopg://u:p@h/db"))
+        assert url.query["options"] == "-c default_transaction_read_only=on"
+
+    def test_keeps_options_already_on_the_url(self) -> None:
+        url = harness.read_only_url(
+            make_url("postgresql+psycopg://u:p@h/db?options=-c%20statement_timeout%3D5s")
+        )
+        options = str(url.query["options"])
+        assert "statement_timeout=5s" in options
+        assert "default_transaction_read_only=on" in options
+
+    def test_leaves_host_database_and_password_alone(self) -> None:
+        url = harness.read_only_url(make_url("postgresql+psycopg://u:p@h:5/db"))
+        assert (url.host, url.port, url.database, url.password) == ("h", 5, "db", "p")
+
+    def test_is_idempotent(self) -> None:
+        once = harness.read_only_url(make_url("postgresql+psycopg://u:p@h/db"))
+        assert harness.read_only_url(once) == once
+
+
+class TestGuardedConfig:
+    def test_every_url_the_config_hands_out_is_read_only(self) -> None:
+        config = harness.guarded_config()
+        assert "default_transaction_read_only=on" in str(config.database.url.query["options"])
+
+
+class TestFuzzyRefusal:
+    def test_trigram_scan_is_refused_with_a_message(
+        self, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        args = harness.argparse.Namespace(no_trigram=False)
+        assert harness.refuse_trigram(args) == 1
+        err = capsys.readouterr().err
+        assert "read-only" in err and "--no-trigram" in err
+
+    def test_relaxed_only_run_is_not_refused(self) -> None:
+        assert harness.refuse_trigram(harness.argparse.Namespace(no_trigram=True)) is None
+
+
+class TestLexicalVariants:
+    def kwargs(self) -> dict[str, object]:
+        return {"text_config": CFG}
+
+    def test_default_variant_is_the_shipped_function_itself(self) -> None:
+        assert harness.lexical_sql_for("shipped") is lexical_sql
+
+    @pytest.mark.parametrize("relaxed", [False, True])
+    def test_default_variant_sql_is_byte_identical(self, relaxed: bool) -> None:
+        got = harness.lexical_sql_for("shipped")(7, text_config=CFG, relaxed=relaxed)
+        assert got == lexical_sql(7, text_config=CFG, relaxed=relaxed)
+
+    def test_unknown_variant_is_refused(self) -> None:
+        with pytest.raises(ValueError, match="unknown"):
+            harness.lexical_sql_for("nope")
+
+    def test_scoped_variant_filters_scope_inside_the_pool_limit(self) -> None:
+        sql = harness.lexical_sql_for("scoped-lexical")(3, text_config=CFG)
+        inner = sql[sql.index("FROM (") : sql.index("LIMIT :pool")]
+        for column in ("collection", "chunk_profile_id", "extractor_profile_id"):
+            assert f"ev0.{column} = :{column}" in inner
+        assert "embedding_vectors_p3" in inner
+
+    def test_scoped_variant_keeps_the_shipped_match_and_rank_expressions(self) -> None:
+        shipped = lexical_sql(3, text_config=CFG)
+        scoped = harness.lexical_sql_for("scoped-lexical")(3, text_config=CFG)
+        rank = "ts_rank(to_tsvector('english', c.content), plainto_tsquery('english', :query))"
+        assert rank in shipped and rank in scoped
+        assert "to_tsvector('english', c0.content) @@ plainto_tsquery('english', :query)" in scoped
+
+    def test_scoped_variant_keeps_the_relaxed_expressions(self) -> None:
+        scoped = harness.lexical_sql_for("scoped-lexical")(3, text_config=CFG, relaxed=True)
+        assert "CAST(:tsq AS tsquery)" in scoped and "CAST(:orq AS tsquery)" in scoped
+
+    def test_scoped_variant_binds_the_shipped_parameters(self) -> None:
+        shipped = lexical_sql(3, text_config=CFG)
+        scoped = harness.lexical_sql_for("scoped-lexical")(3, text_config=CFG)
+        names = {
+            ":query",
+            ":collection",
+            ":chunk_profile_id",
+            ":extractor_profile_id",
+            ":pool",
+            ":k",
+        }
+        assert {n for n in names if n in shipped} == {n for n in names if n in scoped} == names
+
+    def test_tiebreak_variant_only_adds_the_secondary_sort_key(self) -> None:
+        shipped = lexical_sql(3, text_config=CFG)
+        tie = harness.lexical_sql_for("lexical-tiebreak")(3, text_config=CFG)
+        assert tie.endswith(" DESC, c.document_id, c.chunk_index LIMIT :k")
+        assert (
+            tie.replace(", chunk_index", "").replace(
+                " DESC, c.document_id, c.chunk_index LIMIT :k", " DESC LIMIT :k"
+            )
+            == shipped
+        )
+
+    def test_swap_patches_and_restores_the_search_module(self) -> None:
+        original = harness.search_module.lexical_sql
+        with harness.swapped_lexical_sql("scoped-lexical"):
+            assert harness.search_module.lexical_sql is harness.scoped_lexical_sql
+        assert harness.search_module.lexical_sql is original
+
+    def test_swap_restores_after_an_error(self) -> None:
+        original = harness.search_module.lexical_sql
+        with pytest.raises(RuntimeError), harness.swapped_lexical_sql("lexical-tiebreak"):
+            raise RuntimeError("boom")
+        assert harness.search_module.lexical_sql is original
+
+    def test_shipped_swap_installs_nothing(self) -> None:
+        original = harness.search_module.lexical_sql
+        with harness.swapped_lexical_sql("shipped"):
+            assert harness.search_module.lexical_sql is original
+
+
+class TestRankEncoding:
+    def test_unranked_round_trips_through_its_one_marker(self) -> None:
+        encoded = harness.encode_rank(float(harness.UNRANKED))
+        assert encoded == "UNRANKED"
+        assert harness.decode_rank(encoded) == harness.UNRANKED
+
+    def test_a_rank_round_trips_as_an_integer(self) -> None:
+        assert harness.encode_rank(3.0) == 3
+        assert harness.decode_rank(3) == 3
+
+    def test_decode_refuses_another_absence_marker(self) -> None:
+        for bad in ("inf", None, "none", -1, 0, float("inf")):
+            with pytest.raises(ValueError):
+                harness.decode_rank(bad)
+
+
+def record(index: int, kind: str, rank: int | str) -> dict[str, object]:
+    return {"id": index, "query": f"q{index}", "kind": kind, "rank": rank}
+
+
+class TestRankRecords:
+    def test_one_record_per_query_with_position_as_id(self) -> None:
+        queries = [harness.Query("a", "g1", "k1"), harness.Query("b", "g2", "k2")]
+        got = harness.rank_records(queries, [1.0, float(harness.UNRANKED)])
+        assert got == [
+            {"id": 0, "query": "a", "kind": "k1", "rank": 1},
+            {"id": 1, "query": "b", "kind": "k2", "rank": "UNRANKED"},
+        ]
+
+    def test_length_mismatch_is_refused(self) -> None:
+        with pytest.raises(ValueError):
+            harness.rank_records([harness.Query("a", "g", "k")], [])
+
+
+class TestPairRanks:
+    def test_counts_wins_losses_and_p_per_kind_with_the_existing_helpers(self) -> None:
+        base = [record(i, "k", 5) for i in range(12)] + [record(12, "other", 1)]
+        var = [record(i, "k", 2) for i in range(12)] + [record(12, "other", 3)]
+        got = harness.pair_ranks(base, var)
+        assert got["k"]["n"] == 12
+        assert (got["k"]["better"], got["k"]["worse"]) == (12, 0)
+        assert got["k"]["p"] == pytest.approx(harness.sign_test(12, 0))
+        assert got["k"]["p"] < 0.01
+        assert (got["other"]["better"], got["other"]["worse"]) == (0, 1)
+
+    def test_recall_at_1_pairing_ignores_movement_below_the_top(self) -> None:
+        base = [record(0, "k", 8), record(1, "k", 2)]
+        var = [record(0, "k", 3), record(1, "k", 1)]
+        got = harness.pair_ranks(base, var)["k"]
+        assert (got["better"], got["worse"]) == (2, 0)
+        assert (got["better_at_1"], got["worse_at_1"]) == (1, 0)
+
+    def test_unranked_is_worse_than_any_rank(self) -> None:
+        base = [record(0, "k", "UNRANKED")]
+        var = [record(0, "k", 40)]
+        got = harness.pair_ranks(base, var)["k"]
+        assert (got["better"], got["worse"]) == (1, 0)
+        got = harness.pair_ranks(var, base)["k"]
+        assert (got["better"], got["worse"]) == (0, 1)
+
+    def test_pairs_by_id_not_by_file_order(self) -> None:
+        base = [record(0, "k", 1), record(1, "k", 9)]
+        var = [record(1, "k", 2), record(0, "k", 1)]
+        got = harness.pair_ranks(base, var)["k"]
+        assert (got["better"], got["worse"]) == (1, 0)
+
+    def test_files_over_different_queries_are_refused(self) -> None:
+        base = [record(0, "k", 1)]
+        other = [{"id": 0, "query": "different", "kind": "k", "rank": 1}]
+        with pytest.raises(ValueError, match="same queries"):
+            harness.pair_ranks(base, other)
+        with pytest.raises(ValueError, match="same queries"):
+            harness.pair_ranks(base, [record(1, "k", 1)])
+
+    def test_format_names_the_kind_and_the_rule_threshold(self) -> None:
+        got = harness.pair_ranks([record(0, "k", 5)], [record(0, "k", 1)])
+        text = harness.format_pairing(got)
+        assert "k" in text and "p" in text
+
+
+class TestRankFiles:
+    def test_write_then_load_round_trips(self, tmp_path: Path) -> None:
+        records = [record(0, "k", 1), record(1, "k", "UNRANKED")]
+        path = tmp_path / "ranks.json"
+        harness.write_rank_file(
+            path, variant="shipped", queries="q.json", depth=50, records=records
+        )
+        loaded = harness.load_rank_file(path)
+        assert loaded == records
+        assert json.loads(path.read_text())["variant"] == "shipped"
+
+
+class TestTieStats:
+    def test_all_distinct_ranks_have_no_ties(self) -> None:
+        s = harness.tie_stats([0.9, 0.5, 0.1], k=2)
+        assert (s["matches"], s["distinct"], s["top_group"], s["cut_in_tie"]) == (3, 3, 1, False)
+
+    def test_counts_matches_against_distinct_values(self) -> None:
+        s = harness.tie_stats([0.5, 0.5, 0.5, 0.2], k=10)
+        assert (s["matches"], s["distinct"]) == (4, 2)
+
+    def test_top_group_is_the_size_of_the_best_tied_group(self) -> None:
+        assert harness.tie_stats([0.1, 0.5, 0.5, 0.5], k=10)["top_group"] == 3
+
+    def test_cut_in_tie_when_the_kth_and_next_share_a_rank(self) -> None:
+        assert harness.tie_stats([0.9, 0.5, 0.5], k=2)["cut_in_tie"] is True
+        assert harness.tie_stats([0.9, 0.5, 0.5], k=3)["cut_in_tie"] is False
+        assert harness.tie_stats([0.9, 0.5, 0.4], k=2)["cut_in_tie"] is False
+
+    def test_no_matches(self) -> None:
+        s = harness.tie_stats([], k=5)
+        assert (s["matches"], s["distinct"], s["top_group"], s["cut_in_tie"]) == (0, 0, 0, False)
+
+
+class TestSummariseTies:
+    def test_pooled_ratio_and_shares_per_kind(self) -> None:
+        stats = {
+            "a": [
+                harness.tie_stats([0.5, 0.5, 0.5, 0.5], k=2),  # all tied
+                harness.tie_stats([0.9, 0.5], k=1),  # clean
+                harness.tie_stats([], k=1),  # no matches
+            ]
+        }
+        got = harness.summarise_ties(stats)["a"]
+        assert got["queries"] == 3 and got["with_matches"] == 2
+        assert got["matches"] == 6 and got["distinct"] == 3
+        assert got["distinct_over_matches"] == pytest.approx(0.5)
+        assert got["share_with_ties"] == pytest.approx(0.5)
+        assert got["share_cut_in_tie"] == pytest.approx(0.5)
+
+    def test_kind_with_no_matching_query_has_no_ratio(self) -> None:
+        got = harness.summarise_ties({"a": [harness.tie_stats([], k=1)]})["a"]
+        assert got["with_matches"] == 0 and got["distinct_over_matches"] is None
+
+    def test_format_has_a_row_per_kind(self) -> None:
+        text = harness.format_ties(
+            harness.summarise_ties({"alpha": [harness.tie_stats([0.5, 0.5], k=1)]})
+        )
+        assert "alpha" in text
+
+
+class TestSamplePerKind:
+    def queries(self) -> list[object]:
+        return [harness.Query(f"q{i}", "g", "a" if i < 10 else "b") for i in range(14)]
+
+    def test_takes_at_most_n_per_kind_and_is_seeded(self) -> None:
+        one = harness.sample_per_kind(self.queries(), 3, seed=1)
+        two = harness.sample_per_kind(self.queries(), 3, seed=1)
+        assert one == two
+        assert sum(q.kind == "a" for q in one) == 3 and sum(q.kind == "b" for q in one) == 3
+
+    def test_none_keeps_everything_in_file_order(self) -> None:
+        assert harness.sample_per_kind(self.queries(), None, seed=1) == self.queries()
+
+    def test_small_kind_is_kept_whole(self) -> None:
+        assert sum(q.kind == "b" for q in harness.sample_per_kind(self.queries(), 9, seed=1)) == 4
+
+
+PLAN_GIN = """\
+Limit  (cost=1.00..2.00 rows=10 width=8) (actual time=0.5..0.6 rows=2 loops=1)
+  Buffers: shared hit=30 read=4
+  ->  Bitmap Heap Scan on chunks_v2  (actual time=0.1..0.2 rows=2 loops=1)
+        ->  Bitmap Index Scan on ix_chunks_v2_fts  (actual time=0.1..0.1 rows=2 loops=1)
+Planning Time: 0.2 ms
+Execution Time: 1.25 ms""".splitlines()
+
+PLAN_SEQ = """\
+Limit  (cost=1.00..2.00 rows=10 width=8) (actual time=90..91 rows=0 loops=1)
+  Buffers: shared hit=7 read=900
+  ->  Seq Scan on chunks_v2 c  (actual time=90..90 rows=0 loops=1)
+Execution Time: 91.5 ms""".splitlines()
+
+
+class TestPlanFacts:
+    def test_wraps_the_statement(self) -> None:
+        assert harness.explain_statement("SELECT 1").startswith("EXPLAIN (ANALYZE, BUFFERS) ")
+
+    def test_reads_gin_access_time_and_buffers(self) -> None:
+        facts = harness.plan_facts(PLAN_GIN, index_name="ix_chunks_v2_fts")
+        assert facts == {
+            "uses_gin": True,
+            "seq_scan_on_chunks": False,
+            "execution_ms": 1.25,
+            "shared_hit": 30,
+            "shared_read": 4,
+        }
+
+    def test_flags_a_sequential_scan_of_chunks(self) -> None:
+        facts = harness.plan_facts(PLAN_SEQ, index_name="ix_chunks_v2_fts")
+        assert facts["uses_gin"] is False and facts["seq_scan_on_chunks"] is True
+        assert facts["execution_ms"] == 91.5 and facts["shared_read"] == 900
+
+    def test_missing_fields_are_none_not_zero(self) -> None:
+        facts = harness.plan_facts(["Result"], index_name="ix")
+        assert facts["execution_ms"] is None and facts["shared_hit"] is None
+
+    def test_format_pairs_current_and_scoped(self) -> None:
+        text = harness.format_explain(
+            [
+                (
+                    "k",
+                    harness.plan_facts(PLAN_GIN, "ix_chunks_v2_fts"),
+                    harness.plan_facts(PLAN_SEQ, "ix_chunks_v2_fts"),
+                )
+            ]
+        )
+        assert "shipped" in text and "scoped" in text and "GIN" in text

@@ -16,6 +16,12 @@ are allowed to move the query set:
     score     Read that file, run each query through the real search path, and
               print recall@1 / recall@10 / MRR per set. Needs the embedding
               server; seconds per query.
+    ties      How often `ts_rank` ties among a query's lexical matches (D10's
+              settle-first count), per query kind. Read-only SQL; no model.
+    explain   EXPLAIN (ANALYZE, BUFFERS) of the shipped lexical query against
+              the scope-filtered one (C7), to show whether GIN access survives.
+    pair      Paired sign test of two `score --ranks-out` files, per kind.
+              Pure; no database.
     arms      Fetch both arms' pre-fusion candidates for every query, plus the
               shipped rank-1 decision, and cache them outside the repo. Same
               database cost as `score`; run once per revision.
@@ -32,7 +38,8 @@ are allowed to move the query set:
               Needs `compare-models` to have run; one llama-server, minutes.
     fuzzy     Two lexical fallbacks for typo'd queries (pg_trgm, a relaxed
               full-text match) scored against the live database on the phrase
-              sets. Creates the pg_trgm extension; the trigram scan is slow.
+              sets. The trigram arms are refused (they need CREATE EXTENSION,
+              and every connection is read-only): use --no-trigram.
 
 Splitting them is the point. A judgment re-derived on every run is not a
 judgment, it is a coin flip with a seed -- so `build`'s output is checked into
@@ -49,11 +56,19 @@ Usage:
     uv run python scripts/measure_retrieval_quality.py build -o eval/queries.json
     uv run python scripts/measure_retrieval_quality.py perturb -q eval/queries.json
     uv run python scripts/measure_retrieval_quality.py score -q eval/queries.json
+    uv run python scripts/measure_retrieval_quality.py score -q Q --variant scoped-lexical \
+        --ranks-out ~/.local/share/cementic/eval/ranks-scoped.json
+    uv run python scripts/measure_retrieval_quality.py pair BASELINE.json VARIANT.json
+    uv run python scripts/measure_retrieval_quality.py ties -q Q --sample 50
+    uv run python scripts/measure_retrieval_quality.py explain -q Q
     uv run python scripts/measure_retrieval_quality.py arms -q eval/queries.json
     uv run python scripts/measure_retrieval_quality.py ablate
     uv run python scripts/measure_retrieval_quality.py compare-models
     uv run python scripts/measure_retrieval_quality.py riders
     uv run python scripts/measure_retrieval_quality.py fuzzy
+
+Every live connection is opened with `default_transaction_read_only` on, so
+Postgres refuses writes (`guarded_config`).
 
 The database is not reachable from an agent sandbox; run these unsandboxed.
 """
@@ -71,13 +86,16 @@ import subprocess
 import sys
 import time
 import urllib.request
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
+from pydantic import SecretStr
 from sqlalchemy import Connection, text
+from sqlalchemy.engine import URL
 
+import cementic.search as search_module
 from cementic.chunk import chunk_text, tokenizer
 from cementic.config import Config, get_config
 from cementic.db import LEXICAL_TEXT_CONFIG, get_engine
@@ -95,7 +113,7 @@ from cementic.search import (
     split_arms,
 )
 from cementic.storage import read_extracted_text
-from cementic.vector_store import vector_table_name
+from cementic.vector_store import lexical_sql, vector_table_name
 
 #: Default ranking depth requested from search. Matches
 #: `search.MAX_SEARCH_RESULTS`, so recall@10 and MRR are measured over the
@@ -1295,7 +1313,7 @@ def build_phrase_set(conn: Connection, docs: list[tuple[int, str]], n: int) -> l
 
 
 def command_build(args: argparse.Namespace) -> int:
-    config = get_config()
+    config = guarded_config()
     engine = get_engine(config.database.url)
     rng = random.Random(SEED)
     t0 = time.perf_counter()
@@ -1377,37 +1395,57 @@ def command_score(args: argparse.Namespace) -> int:
     queries = [Query(**q) for q in payload["queries"]]
     collection = payload["collection"]
 
-    config = get_config()
+    config = guarded_config()
     if args.lexical_pool is not None:
         config.search.lexical_candidate_pool = args.lexical_pool
     searcher = Searcher(config)
     t0 = time.perf_counter()
+    if args.ranks_out and inside_repo(Path(args.ranks_out)):
+        print("--ranks-out holds query text: write it outside the repository", file=sys.stderr)
+        return 1
 
-    by_kind: dict[str, list[Query]] = {}
-    for query in queries:
-        by_kind.setdefault(query.kind, []).append(query)
+    by_kind: dict[str, list[tuple[int, Query]]] = {}
+    for position, query in enumerate(queries):
+        by_kind.setdefault(query.kind, []).append((position, query))
+    ranks = [float(UNRANKED)] * len(queries)
+    print(f"lexical variant: {args.variant}", flush=True)
 
     overall: dict[str, tuple[float, float, float]] = {}
-    for kind, group in by_kind.items():
-        totals = [0, 0, 0.0]
-        for i, query in enumerate(group, start=1):
-            ranked = deduplicate(
-                [
-                    document_key(r["source_path"])
-                    for r in searcher.search(
-                        query.query, top_k=args.depth, collections=[collection]
+    with swapped_lexical_sql(args.variant):
+        for kind, group in by_kind.items():
+            totals = [0, 0, 0.0]
+            for i, (position, query) in enumerate(group, start=1):
+                ranked = deduplicate(
+                    [
+                        document_key(r["source_path"])
+                        for r in searcher.search(
+                            query.query, top_k=args.depth, collections=[collection]
+                        )
+                    ]
+                )
+                ranks[position] = gold_rank(ranked, query.gold)
+                r1, r10, mrr = metrics(ranked, query.gold)
+                totals[0] += r1
+                totals[1] += r10
+                totals[2] += mrr
+                if i % 25 == 0:
+                    print(
+                        f"  {kind}: {i}/{len(group)} ({time.perf_counter() - t0:.0f}s)", flush=True
                     )
-                ]
-            )
-            r1, r10, mrr = metrics(ranked, query.gold)
-            totals[0] += r1
-            totals[1] += r10
-            totals[2] += mrr
-            if i % 25 == 0:
-                print(f"  {kind}: {i}/{len(group)} ({time.perf_counter() - t0:.0f}s)", flush=True)
-        n = len(group)
-        overall[kind] = (totals[0] / n, totals[1] / n, totals[2] / n)
-        print(format_table(kind, {"search": overall[kind]}, n, args.depth), flush=True)
+            n = len(group)
+            overall[kind] = (totals[0] / n, totals[1] / n, totals[2] / n)
+            print(format_table(kind, {"search": overall[kind]}, n, args.depth), flush=True)
+
+    if args.ranks_out:
+        out = Path(args.ranks_out).expanduser()
+        write_rank_file(
+            out,
+            variant=args.variant,
+            queries=args.queries,
+            depth=args.depth,
+            records=rank_records(queries, ranks),
+        )
+        print(f"wrote per-query ranks to {out}")
 
     print(f"\ntotal {time.perf_counter() - t0:.0f}s at depth {args.depth}", flush=True)
     if args.json:
@@ -1422,7 +1460,7 @@ def command_arms(args: argparse.Namespace) -> int:
     queries = [Query(**q) for q in payload["queries"]]
     collection = payload["collection"]
 
-    config = get_config()
+    config = guarded_config()
     if not config.search.hybrid:
         print("search.hybrid is off: there is no lexical arm to ablate", file=sys.stderr)
         return 1
@@ -1772,7 +1810,7 @@ def command_compare_models(args: argparse.Namespace) -> int:
         return 1
     out_dir = Path(args.out).expanduser()
     out_dir.mkdir(parents=True, exist_ok=True)
-    config = get_config()
+    config = guarded_config()
     sample_path = out_dir / "sample.json"
     if not sample_path.exists():
         with get_engine(config.database.url).connect() as conn:
@@ -1948,12 +1986,12 @@ def command_fuzzy(args: argparse.Namespace) -> int:
     kinds = args.kinds.split(",")
     queries = [Query(**q) for q in payload["queries"] if q["kind"] in kinds]
     collection = payload["collection"]
-    config = get_config()
+    refused = refuse_trigram(args)
+    if refused is not None:
+        return refused
+    config = guarded_config()
     engine = get_engine(config.database.url)
 
-    if not args.no_trigram:
-        with engine.begin() as conn:
-            conn.execute(text("CREATE EXTENSION IF NOT EXISTS pg_trgm"))
     with engine.connect() as conn:
         revision = active_revision(conn, collection)
         table = vector_table_name(int(revision.embedding_profile_id))
@@ -2153,6 +2191,462 @@ def command_riders(args: argparse.Namespace) -> int:
     return 0
 
 
+# --------------------------------------------------------------------------
+# Wave A diagnostics: read-only guard, lexical-arm variants, ties, explain, pairing
+# --------------------------------------------------------------------------
+#
+# Functions marked (pure) take and return values; the `command_*` functions and the
+# two rank-file readers/writers are the shells.
+
+#: Session option that makes Postgres refuse every write on a connection. Applied
+#: through the URL, so it covers each connection of the engine `Searcher` takes
+#: from `get_engine` as well as the ones the script opens itself. A session can
+#: still `SET` it back; this stops accidents, not a script that tries.
+READ_ONLY_OPTION = "-c default_transaction_read_only=on"
+
+#: Pre-registered adoption threshold for a variant (PLAN.md, Wave A plan).
+ADOPT_P = 0.01
+
+#: The JSON spelling of `UNRANKED` in a per-query ranks file.
+UNRANKED_LABEL = "UNRANKED"
+
+LEXICAL_VARIANTS = ("shipped", "scoped-lexical", "lexical-tiebreak")
+
+
+def read_only_url(url: URL) -> URL:
+    """`url` with the read-only session option added to any it already has (pure)."""
+    existing = url.query.get("options")
+    if existing is None:
+        options = READ_ONLY_OPTION
+    else:
+        current = existing if isinstance(existing, str) else " ".join(existing)
+        options = current if READ_ONLY_OPTION in current else f"{current} {READ_ONLY_OPTION}"
+    return url.update_query_dict({"options": options})
+
+
+def guarded_config(config: Config | None = None) -> Config:
+    """The config with its database URL made read-only (mutates and returns it).
+
+    Every engine is built from `config.database.url`, `Searcher` included, so
+    patching the one URL guards every live connection this script opens.
+    """
+    config = config or get_config()
+    guarded = read_only_url(config.database.url)
+    config.database.url_override = SecretStr(guarded.render_as_string(hide_password=False))
+    return config
+
+
+def refuse_trigram(args: argparse.Namespace) -> int | None:
+    """Exit code if `fuzzy` was asked for the trigram arms, else None (pure).
+
+    They need `CREATE EXTENSION pg_trgm`, a write, and a trigram index needs the
+    user's own approval (PLAN.md decision log, 2026-11-26).
+    """
+    if args.no_trigram:
+        return None
+    print(
+        "fuzzy: refusing the trigram arms. Every connection this script opens is "
+        "read-only (default_transaction_read_only), so CREATE EXTENSION pg_trgm "
+        "cannot run, and a trigram index needs the user's approval. "
+        "Re-run with --no-trigram to score the relaxed OR arm alone.",
+        file=sys.stderr,
+    )
+    return 1
+
+
+def _match_and_rank(text_config: str, relaxed: bool) -> tuple[str, str]:
+    """The match and rank expressions `vector_store.lexical_sql` builds (pure)."""
+    if relaxed:
+        return "CAST(:tsq AS tsquery)", "CAST(:orq AS tsquery)"
+    expression = f"plainto_tsquery('{text_config}', :query)"
+    return expression, expression
+
+
+def scoped_lexical_sql(profile_id: int, *, text_config: str, relaxed: bool = False) -> str:
+    """C7's variant: the scope filter applies before the pool LIMIT (pure).
+
+    The shipped query takes the first `:pool` text matches of the whole,
+    multi-collection `chunks_v2` and filters scope afterwards, so other
+    collections and superseded revisions can fill the pool. Here the vector row
+    that defines scope is joined inside the pool, which makes the pool count only
+    in-scope matches. Whether the planner still reaches the GIN index is the
+    question `explain` answers; the shipped docstring says it may not.
+    """
+    table = vector_table_name(profile_id)
+    match, ranked = _match_and_rank(text_config, relaxed)
+    rank = f"ts_rank(to_tsvector('{text_config}', c.content), {ranked})"
+    return (
+        "SELECT sd.id AS document_id, sd.collection AS collection, "
+        f"sd.source_path AS source_path, c.content AS content, {rank} AS rank "
+        "FROM ("
+        "  SELECT c0.id, c0.document_id, c0.content FROM chunks_v2 c0 "
+        f"  JOIN {table} ev0 ON ev0.chunk_id = c0.id "
+        f"  WHERE to_tsvector('{text_config}', c0.content) @@ {match} "
+        "  AND ev0.collection = :collection "
+        "  AND ev0.chunk_profile_id = :chunk_profile_id "
+        "  AND ev0.extractor_profile_id = :extractor_profile_id "
+        "  LIMIT :pool"
+        ") c "
+        "JOIN source_documents sd ON sd.id = c.document_id "
+        f"ORDER BY {rank} DESC "
+        "LIMIT :k"
+    )
+
+
+def tiebreak_lexical_sql(profile_id: int, *, text_config: str, relaxed: bool = False) -> str:
+    """D10's variant: the shipped query plus (document id, chunk index) as a tie key (pure)."""
+    sql: str = lexical_sql(profile_id, text_config=text_config, relaxed=relaxed)
+    inner = "SELECT id, document_id, content FROM chunks_v2"
+    tail = " DESC LIMIT :k"
+    if sql.count(inner) != 1 or not sql.endswith(tail):
+        raise RuntimeError("lexical_sql changed shape: update tiebreak_lexical_sql")
+    sql = sql.replace(inner, "SELECT id, document_id, chunk_index, content FROM chunks_v2")
+    return sql[: -len(tail)] + " DESC, c.document_id, c.chunk_index LIMIT :k"
+
+
+def lexical_sql_for(variant: str) -> Callable[..., str]:
+    """The lexical-arm SQL builder for a variant name (pure)."""
+    builders: dict[str, Callable[..., str]] = {
+        "shipped": lexical_sql,
+        "scoped-lexical": scoped_lexical_sql,
+        "lexical-tiebreak": tiebreak_lexical_sql,
+    }
+    if variant not in builders:
+        raise ValueError(f"unknown lexical variant {variant!r}; choose from {LEXICAL_VARIANTS}")
+    return builders[variant]
+
+
+@contextlib.contextmanager
+def swapped_lexical_sql(variant: str) -> Iterator[None]:
+    """Run `Searcher` with a variant's lexical SQL, then put the shipped one back.
+
+    `Searcher` resolves `lexical_sql` from `cementic.search` at call time, so
+    rebinding that name swaps the arm without editing `src/`. The shipped variant
+    rebinds nothing: it is the production path itself.
+    """
+    builder = lexical_sql_for(variant)
+    if builder is search_module.lexical_sql:
+        yield
+        return
+    original = search_module.lexical_sql
+    search_module.lexical_sql = builder
+    try:
+        yield
+    finally:
+        search_module.lexical_sql = original
+
+
+def encode_rank(rank: float) -> int | str:
+    """A gold rank as stored in a ranks file: an int, or `UNRANKED` (pure)."""
+    return UNRANKED_LABEL if rank >= UNRANKED else int(rank)
+
+
+def decode_rank(value: object) -> int:
+    """Inverse of `encode_rank`; refuses any other spelling of absence (pure)."""
+    if value == UNRANKED_LABEL:
+        return UNRANKED
+    if isinstance(value, int) and not isinstance(value, bool) and 1 <= value < UNRANKED:
+        return value
+    raise ValueError(f"not a rank: {value!r} (a position from 1, or {UNRANKED_LABEL!r})")
+
+
+def rank_records(queries: list[Query], ranks: list[float]) -> list[dict[str, Any]]:
+    """Per-query gold ranks for a ranks file; the id is the query's file position (pure)."""
+    if len(queries) != len(ranks):
+        raise ValueError(f"{len(queries)} queries but {len(ranks)} ranks")
+    return [
+        {"id": i, "query": q.query, "kind": q.kind, "rank": encode_rank(r)}
+        for i, (q, r) in enumerate(zip(queries, ranks, strict=True))
+    ]
+
+
+def inside_repo(path: Path) -> bool:
+    """Whether `path` is under this repository (pure). Rank files hold query text."""
+    root = Path(__file__).resolve().parents[1]
+    return root in path.expanduser().resolve().parents
+
+
+def write_rank_file(
+    path: Path, *, variant: str, queries: str, depth: int, records: list[dict[str, Any]]
+) -> None:
+    """Write per-query ranks as JSON (shell)."""
+    payload = {"variant": variant, "queries": queries, "depth": depth, "ranks": records}
+    path.write_text(json.dumps(payload, indent=1))
+
+
+def load_rank_file(path: Path) -> list[dict[str, Any]]:
+    """Read a ranks file, validating every rank (shell)."""
+    records: list[dict[str, Any]] = json.loads(path.read_text())["ranks"]
+    for record in records:
+        decode_rank(record["rank"])
+    return records
+
+
+def pair_ranks(
+    baseline: list[dict[str, Any]], variant: list[dict[str, Any]]
+) -> dict[str, dict[str, Any]]:
+    """Per kind, the variant against the baseline, as the rules pair them (pure).
+
+    `better`/`worse` count any rank movement (`paired`); the `_at_1` counts are
+    recall@1 alone (`paired_at_1`). Pairing is by query id, and the two files
+    must hold the same queries.
+    """
+    base = {r["id"]: r for r in baseline}
+    var = {r["id"]: r for r in variant}
+    same = base.keys() == var.keys() and all(
+        (base[i]["query"], base[i]["kind"]) == (var[i]["query"], var[i]["kind"]) for i in base
+    )
+    if not same:
+        raise ValueError("the two ranks files are not over the same queries")
+    kinds: dict[str, list[int]] = {}
+    for record in baseline:
+        kinds.setdefault(record["kind"], []).append(record["id"])
+    result: dict[str, dict[str, Any]] = {}
+    for kind, ids in kinds.items():
+        b = [decode_rank(base[i]["rank"]) for i in ids]
+        v = [decode_rank(var[i]["rank"]) for i in ids]
+        better, worse, p = paired(v, b)
+        better1, worse1, p1 = paired_at_1(v, b)
+        result[kind] = {
+            "n": len(ids),
+            "better": better,
+            "worse": worse,
+            "p": p,
+            "better_at_1": better1,
+            "worse_at_1": worse1,
+            "p_at_1": p1,
+        }
+    return result
+
+
+def format_pairing(pairing: dict[str, dict[str, Any]]) -> str:
+    """The per-kind paired table; `*` marks p below the adoption threshold (pure)."""
+    lines = [
+        f"variant vs baseline, two-sided sign test, adopt only at p < {ADOPT_P}",
+        f"{'kind':<22} {'n':>5} {'better':>7} {'worse':>6} {'p':>8}"
+        f" {'b@1':>5} {'w@1':>5} {'p@1':>8}",
+    ]
+    for kind, r in pairing.items():
+        lines.append(
+            f"{kind:<22} {r['n']:>5} {r['better']:>7} {r['worse']:>6} {r['p']:>8.4f}"
+            f"{'*' if r['p'] < ADOPT_P else ' '}"
+            f"{r['better_at_1']:>5} {r['worse_at_1']:>5} {r['p_at_1']:>8.4f}"
+            f"{'*' if r['p_at_1'] < ADOPT_P else ' '}"
+        )
+    return "\n".join(lines)
+
+
+def sample_per_kind(queries: list[Query], n: int | None, seed: int) -> list[Query]:
+    """At most `n` queries of each kind, seeded, in file order; None keeps all (pure)."""
+    if n is None:
+        return list(queries)
+    by_kind: dict[str, list[int]] = {}
+    for i, q in enumerate(queries):
+        by_kind.setdefault(q.kind, []).append(i)
+    rng = random.Random(seed)
+    keep: set[int] = set()
+    for indices in by_kind.values():
+        keep.update(rng.sample(indices, min(n, len(indices))))
+    return [q for i, q in enumerate(queries) if i in keep]
+
+
+def tie_stats(ranks: list[float], k: int) -> dict[str, Any]:
+    """How one query's lexical matches tie on `ts_rank` (pure).
+
+    `matches` vs `distinct` is D10's `count(*)` vs `count(DISTINCT rank)`.
+    `top_group` is the size of the best-ranked group of equal ranks, and
+    `cut_in_tie` says whether the arm's cut at `k` rows falls inside a tie, so
+    that which tied chunk survives the cut is arbitrary.
+    """
+    ordered = sorted(ranks, reverse=True)
+    return {
+        "matches": len(ordered),
+        "distinct": len(set(ordered)),
+        "top_group": ordered.count(ordered[0]) if ordered else 0,
+        "cut_in_tie": len(ordered) > k and ordered[k - 1] == ordered[k],
+    }
+
+
+def summarise_ties(stats: dict[str, list[dict[str, Any]]]) -> dict[str, dict[str, Any]]:
+    """Per kind: pooled distinct/matches and the share of queries that tie (pure)."""
+    out: dict[str, dict[str, Any]] = {}
+    for kind, group in stats.items():
+        hit = [s for s in group if s["matches"] > 0]
+        matches = sum(s["matches"] for s in hit)
+        distinct = sum(s["distinct"] for s in hit)
+        ratios = sorted(s["distinct"] / s["matches"] for s in hit)
+        out[kind] = {
+            "queries": len(group),
+            "with_matches": len(hit),
+            "matches": matches,
+            "distinct": distinct,
+            "distinct_over_matches": distinct / matches if matches else None,
+            "median_query_ratio": ratios[len(ratios) // 2] if ratios else None,
+            "min_query_ratio": ratios[0] if ratios else None,
+            "share_with_ties": (
+                sum(s["distinct"] < s["matches"] for s in hit) / len(hit) if hit else None
+            ),
+            "share_top_tied": (
+                sum(s["top_group"] > 1 for s in hit) / len(hit) if hit else None
+            ),
+            "share_cut_in_tie": (
+                sum(s["cut_in_tie"] for s in hit) / len(hit) if hit else None
+            ),
+        }
+    return out
+
+
+def format_ties(summary: dict[str, dict[str, Any]]) -> str:
+    """Per-kind tie table (pure). A ratio well below 1 confirms D10's ties."""
+
+    def cell(value: float | None) -> str:
+        return f"{value:>8.3f}" if value is not None else f"{'-':>8}"
+
+    lines = [
+        "ts_rank ties among each query's lexical matches (distinct/matches; 1.0 = no ties)",
+        f"{'kind':<22} {'queries':>7} {'matched':>7} {'pooled':>8} {'median':>8} {'min':>8}"
+        f" {'w/ties':>8} {'top tied':>8} {'cut tied':>8}",
+    ]
+    for kind, s in summary.items():
+        lines.append(
+            f"{kind:<22} {s['queries']:>7} {s['with_matches']:>7}"
+            f"{cell(s['distinct_over_matches'])}{cell(s['median_query_ratio'])}"
+            f"{cell(s['min_query_ratio'])}{cell(s['share_with_ties'])}"
+            f"{cell(s['share_top_tied'])}{cell(s['share_cut_in_tie'])}"
+        )
+    return "\n".join(lines)
+
+
+def explain_statement(sql: str) -> str:
+    """`sql` under EXPLAIN (ANALYZE, BUFFERS) (pure)."""
+    return f"EXPLAIN (ANALYZE, BUFFERS) {sql}"
+
+
+def plan_facts(lines: list[str], index_name: str) -> dict[str, Any]:
+    """What C7 needs from a plan: GIN access, a chunk seq scan, time, buffers (pure)."""
+    time_ms = None
+    for line in lines:
+        found = re.search(r"Execution Time: ([\d.]+) ms", line)
+        if found:
+            time_ms = float(found.group(1))
+    hit = read = None
+    for line in lines:
+        found = re.search(r"Buffers: shared (.*)", line)
+        if found:
+            fields = dict(re.findall(r"(hit|read)=(\d+)", found.group(1)))
+            hit, read = int(fields.get("hit", 0)), int(fields.get("read", 0))
+            break  # the top node's line covers its whole subtree
+    return {
+        "uses_gin": any("Index Scan" in line and index_name in line for line in lines),
+        "seq_scan_on_chunks": any("Seq Scan on chunks_v2" in line for line in lines),
+        "execution_ms": time_ms,
+        "shared_hit": hit,
+        "shared_read": read,
+    }
+
+
+def format_explain(rows: list[tuple[str, dict[str, Any], dict[str, Any]]]) -> str:
+    """One line per query: shipped vs scoped plan facts (pure)."""
+
+    def part(facts: dict[str, Any]) -> str:
+        access = "GIN" if facts["uses_gin"] else ("SEQ" if facts["seq_scan_on_chunks"] else "other")
+        ms = facts["execution_ms"]
+        return (
+            f"{access:<5} {f'{ms:.1f} ms' if ms is not None else '-':>10} "
+            f"hit {facts['shared_hit'] if facts['shared_hit'] is not None else '-':>7} "
+            f"read {facts['shared_read'] if facts['shared_read'] is not None else '-':>7}"
+        )
+
+    lines = [f"{'kind':<22} | {'shipped':<38} | {'scoped':<38}"]
+    lines += [f"{kind:<22} | {part(a)} | {part(b)}" for kind, a, b in rows]
+    return "\n".join(lines)
+
+
+def _load_queries(path: str) -> tuple[list[Query], str]:
+    payload = json.loads(Path(path).read_text())
+    return [Query(**q) for q in payload["queries"]], payload["collection"]
+
+
+def command_ties(args: argparse.Namespace) -> int:
+    """D10's settle-first count, over the shipped lexical query (shell)."""
+    queries, collection = _load_queries(args.queries)
+    queries = sample_per_kind(queries, args.sample, SEED)
+    config = guarded_config()
+    pool = config.search.lexical_candidate_pool
+    cut = arm_fetch_limit(PRODUCTION_DEPTH)
+    stats: dict[str, list[dict[str, Any]]] = {}
+    with get_engine(config.database.url).connect() as conn:
+        revision = active_revision(conn, collection)
+        sql = text(
+            lexical_sql(int(revision.embedding_profile_id), text_config=LEXICAL_TEXT_CONFIG)
+        )
+        for query in queries:
+            rows = conn.execute(
+                sql,
+                {
+                    "query": query.query,
+                    "collection": collection,
+                    "chunk_profile_id": revision.chunk_profile_id,
+                    "extractor_profile_id": revision.extractor_profile_id,
+                    "pool": pool,
+                    "k": pool,  # every in-scope pool row, not just the arm's cut
+                },
+            ).fetchall()
+            stats.setdefault(query.kind, []).append(tie_stats([float(r.rank) for r in rows], cut))
+    print(f"{len(queries)} queries, pool {pool}, arm cut {cut}")
+    print(format_ties(summarise_ties(stats)))
+    return 0
+
+
+def command_explain(args: argparse.Namespace) -> int:
+    """C7's evidence: the shipped lexical query against the scoped one (shell)."""
+    from cementic.db import LEXICAL_INDEX_NAME
+
+    queries, collection = _load_queries(args.queries)
+    queries = sample_per_kind(queries, args.sample, SEED)
+    config = guarded_config()
+    pool = args.pool or config.search.lexical_candidate_pool
+    rows: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
+    with get_engine(config.database.url).connect() as conn:
+        revision = active_revision(conn, collection)
+        profile = int(revision.embedding_profile_id)
+        for query in queries:
+            params = {
+                "query": query.query,
+                "collection": collection,
+                "chunk_profile_id": revision.chunk_profile_id,
+                "extractor_profile_id": revision.extractor_profile_id,
+                "pool": pool,
+                "k": arm_fetch_limit(PRODUCTION_DEPTH),
+            }
+            facts = []
+            for variant in ("shipped", "scoped-lexical"):
+                sql = lexical_sql_for(variant)(profile, text_config=LEXICAL_TEXT_CONFIG)
+                plan = [r[0] for r in conn.execute(text(explain_statement(sql)), params)]
+                if args.plans:
+                    print(f"--- {query.kind} / {variant}\n" + "\n".join(plan), flush=True)
+                facts.append(plan_facts(plan, LEXICAL_INDEX_NAME))
+            rows.append((query.kind, facts[0], facts[1]))
+    print(format_explain(rows))
+    print(
+        "C7 anti-scope: a scoped variant that shows SEQ above has lost GIN access, and "
+        "raising the pool only postpones starvation."
+    )
+    return 0
+
+
+def command_pair(args: argparse.Namespace) -> int:
+    """Pair two per-query ranks files, per kind (shell over `pair_ranks`)."""
+    pairing = pair_ranks(
+        load_rank_file(Path(args.baseline).expanduser()),
+        load_rank_file(Path(args.variant).expanduser()),
+    )
+    print(format_pairing(pairing))
+    if args.json:
+        print(json.dumps(pairing, indent=2, sort_keys=True))
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     sub = parser.add_subparsers(dest="command", required=True)
@@ -2184,7 +2678,36 @@ def main() -> int:
         "(the shipped value is the config default)",
     )
     score.add_argument("--json", action="store_true", help="also emit machine-readable totals")
+    score.add_argument(
+        "--variant",
+        choices=LEXICAL_VARIANTS,
+        default="shipped",
+        help="lexical-arm SQL to score, swapped in-process (default: the shipped query)",
+    )
+    score.add_argument(
+        "--ranks-out",
+        default=None,
+        help="write per-query gold ranks here (outside the repo), for `pair`",
+    )
     score.set_defaults(func=command_score)
+
+    ties = sub.add_parser("ties", help="how often ts_rank ties among a query's lexical matches")
+    ties.add_argument("-q", "--queries", default="eval/queries.json")
+    ties.add_argument("--sample", type=int, default=None, help="queries per kind (default: all)")
+    ties.set_defaults(func=command_ties)
+
+    explain = sub.add_parser("explain", help="EXPLAIN ANALYZE: shipped vs scoped lexical query")
+    explain.add_argument("-q", "--queries", default="eval/queries.json")
+    explain.add_argument("--sample", type=int, default=3, help="queries per kind (default 3)")
+    explain.add_argument("--pool", type=int, default=None, help="override the candidate pool")
+    explain.add_argument("--plans", action="store_true", help="also print each full plan")
+    explain.set_defaults(func=command_explain)
+
+    pair = sub.add_parser("pair", help="paired sign test of two `score --ranks-out` files")
+    pair.add_argument("baseline", help="ranks file of the shipped path")
+    pair.add_argument("variant", help="ranks file of the variant")
+    pair.add_argument("--json", action="store_true", help="also emit machine-readable counts")
+    pair.set_defaults(func=command_pair)
 
     arms = sub.add_parser("arms", help="cache both arms' pre-fusion candidates per query")
     arms.add_argument("-q", "--queries", default="eval/queries.json")
