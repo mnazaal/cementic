@@ -1704,6 +1704,43 @@ def matches_document(conn: Connection, query: str, doc_id: int) -> bool:
     )
 
 
+def lexical_arm_can_reach(conn: Connection, query: str, doc_id: int) -> bool:
+    """Whether the shipped lexical arm can return `doc_id` for `query` (shell).
+
+    True when a chunk of the document matches the exact `plainto_tsquery`, or
+    the relaxed tsquery the typo fallback builds (`Searcher._typo_fallback`:
+    the query's lexemes, then `search.relaxed_tsquery` at `RELAXED_TERM_SHARE`).
+    Deliberately conservative: the fallback only fires when the whole exact arm
+    comes back empty, but this answers True whenever the relaxed form matches
+    the gold, so a kind built on "the lexical arm cannot return the gold" never
+    leans on another document happening to match. For one or two lexemes the
+    relaxed form needs all of them, so it equals the exact one; past
+    `RELAXED_MAX_TERMS` the fallback is skipped and only the exact form counts.
+    """
+    if matches_document(conn, query, doc_id):
+        return True
+    lexemes = [
+        row[0]
+        for row in conn.execute(
+            text(f"select lexeme from unnest(to_tsvector('{LEXICAL_TEXT_CONFIG}', :q))"),
+            {"q": query},
+        ).fetchall()
+    ]
+    tsquery = relaxed_tsquery(lexemes, RELAXED_TERM_SHARE)
+    if tsquery is None:
+        return False
+    return bool(
+        conn.execute(
+            text(
+                "select exists (select 1 from chunks_v2 where document_id = :d "
+                f"and to_tsvector('{LEXICAL_TEXT_CONFIG}', content) "
+                "@@ CAST(:tsq AS tsquery))"
+            ),
+            {"d": doc_id, "tsq": tsquery},
+        ).scalar()
+    )
+
+
 def document_chunks(
     conn: Connection, doc_id: int, *, offset: int = 0, limit: int = 8
 ) -> list[str]:
@@ -1722,9 +1759,10 @@ def build_identifier_set(conn: Connection, docs: list[tuple[int, str]], n: int) 
     """`identifier-split`: `InstantNGP` typed as `instant ngp` (shell).
 
     Accepted when the identifier itself is a known item for the document (so
-    the document holds it and nothing else does) and the typed form is not an
-    exact full-text match for that document. The second predicate is the
-    reverse of `is_known_item`'s.
+    the document holds it and nothing else does) and the shipped lexical arm
+    cannot reach the document with the typed form (`lexical_arm_can_reach`:
+    neither the exact match nor the typo fallback's relaxed one). The second
+    predicate is the reverse of `is_known_item`'s.
     """
     out: list[Query] = []
     tried = 0
@@ -1739,7 +1777,9 @@ def build_identifier_set(conn: Connection, docs: list[tuple[int, str]], n: int) 
             if typed is None:
                 continue
             tried += 1
-            if is_known_item(conn, token, doc_id) and not matches_document(conn, typed, doc_id):
+            if is_known_item(conn, token, doc_id) and not lexical_arm_can_reach(
+                conn, typed, doc_id
+            ):
                 out.append(
                     Query(query=typed, gold=document_key(source_path), kind="identifier-split")
                 )
@@ -1753,8 +1793,8 @@ def build_typo_one_set(
 ) -> list[Query]:
     """`typo-1word`: a rare token with one slip, whose clean form is a known item (shell).
 
-    The typo must not be an exact full-text match for the gold, or it is not a
-    typo as far as the lexical arm can tell.
+    The lexical arm must not reach the gold with the typo (`lexical_arm_can_reach`),
+    or it is not a typo as far as the lexical arm can tell.
     """
     out: list[Query] = []
     tried = 0
@@ -1771,7 +1811,7 @@ def build_typo_one_set(
             if not is_known_item(conn, token, doc_id):
                 continue
             damaged = corrupt_word(token, random.Random(f"{seed}:typo-1word:{token}"))
-            if damaged is not None and not matches_document(conn, damaged, doc_id):
+            if damaged is not None and not lexical_arm_can_reach(conn, damaged, doc_id):
                 out.append(
                     Query(query=damaged, gold=document_key(source_path), kind="typo-1word")
                 )
@@ -1797,7 +1837,7 @@ def build_typo_two_set(
             if not is_known_item(conn, pair, doc_id):
                 continue
             damaged = corrupt_phrase(pair, random.Random(f"{seed}:typo-2word:{pair}"))
-            if damaged is not None and not matches_document(conn, damaged, doc_id):
+            if damaged is not None and not lexical_arm_can_reach(conn, damaged, doc_id):
                 out.append(
                     Query(query=damaged, gold=document_key(source_path), kind="typo-2word")
                 )
@@ -1811,7 +1851,9 @@ def build_unmatchable_set(conn: Connection, docs: list[tuple[int, str]], n: int)
 
     Three database predicates, all on the clean phrase a person types:
     the raw span as stored matches the gold (the phrase really is in its text),
-    the clean phrase does not match the gold, and at most
+    the lexical arm cannot reach the gold with the clean phrase (neither the
+    exact match nor the typo fallback's relaxed one, which a long phrase with
+    one mangled word would otherwise satisfy), and at most
     `MAX_MATCHING_DOCUMENTS` other documents match it, so a different
     legitimate answer does not turn recall@1 into noise.
     """
@@ -1834,7 +1876,9 @@ def build_unmatchable_set(conn: Connection, docs: list[tuple[int, str]], n: int)
             candidates.extend(mangled_phrase_candidates(chunk))
         for raw, clean in candidates[:12]:
             tried += 1
-            if not matches_document(conn, raw, doc_id) or matches_document(conn, clean, doc_id):
+            if not matches_document(conn, raw, doc_id) or lexical_arm_can_reach(
+                conn, clean, doc_id
+            ):
                 continue
             others = set(matching_document_ids(conn, clean, MATCH_PROBE_ROWS))
             if len(others) <= MAX_MATCHING_DOCUMENTS:

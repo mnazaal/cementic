@@ -1080,6 +1080,10 @@ FAKE_CORPUS = {
 }
 
 
+#: A few of the English text configuration's stop words, enough for the phrases here.
+FAKE_STOPWORDS = {"the", "of", "a", "an", "and", "to", "in", "for", "we", "under", "is"}
+
+
 def _words(value: str) -> set[str]:
     return set(_re.findall(r"[^\W_]+", value.lower()))
 
@@ -1115,6 +1119,15 @@ class FakeConnection:
 
     def execute(self, statement, params: dict | None = None) -> FakeResult:
         sql, p = str(statement), params or {}
+        if "unnest(to_tsvector" in sql:
+            seen = dict.fromkeys(sorted(_words(p["q"]) - FAKE_STOPWORDS))
+            return FakeResult([(w,) for w in seen])
+        if "CAST(:tsq AS tsquery)" in sql:
+            groups = [_re.findall(r"'((?:[^']|'')*)'", g) for g in p["tsq"].split(" | ")]
+            chunks = self.docs[p["d"]][1]
+            return FakeResult(
+                [(any(any(set(g) <= _words(c) for g in groups) for c in chunks),)]
+            )
         if "from source_documents" in sql and "select id, source_path" in sql:
             return FakeResult([(i, path) for i, (path, _c) in self.docs.items()])
         if sql.startswith("select exists"):
@@ -1141,6 +1154,41 @@ class FakeConnection:
 class FakeEngine:
     def connect(self) -> FakeConnection:
         return FakeConnection()
+
+
+FROG = 2  # the "efficient locomotion" document in FAKE_CORPUS
+
+
+class TestLexicalArmCanReach:
+    """The lexical arm reaches a document by the exact AND or by the typo fallback."""
+
+    def test_a_phrase_with_one_mangled_word_is_reached_by_the_relaxed_form(self) -> None:
+        conn = FakeConnection()
+        phrase = "novel efficient locomotion model"
+        assert not harness.matches_document(conn, phrase, FROG)
+        assert harness.lexical_arm_can_reach(conn, phrase, FROG)
+
+    def test_two_terms_need_both_so_the_relaxed_form_adds_nothing(self) -> None:
+        conn = FakeConnection()
+        assert not harness.lexical_arm_can_reach(conn, "efficient locomotion", FROG)
+        assert harness.lexical_arm_can_reach(conn, "novel locomotion", FROG)
+
+    def test_one_term_is_exact_or_nothing(self) -> None:
+        conn = FakeConnection()
+        assert not harness.lexical_arm_can_reach(conn, "efficient", FROG)
+        assert harness.lexical_arm_can_reach(conn, "locomotion", FROG)
+
+    def test_a_query_past_the_fallback_term_cap_is_exact_only(self) -> None:
+        conn = FakeConnection()
+        long_query = "novel locomotion model efficient aa bb cc dd ee"
+        lexemes = sorted(_words(long_query))
+        assert harness.relaxed_tsquery(lexemes, harness.RELAXED_TERM_SHARE) is None
+        assert not harness.lexical_arm_can_reach(conn, long_query, FROG)
+
+    def test_unmatchable_phrases_the_fallback_would_reach_are_not_drawn(self) -> None:
+        conn = FakeConnection()
+        docs = [(FROG, "/docs/" + list(FAKE_CORPUS)[1])]
+        assert harness.build_unmatchable_set(conn, docs, 2) == []
 
 
 class TestBuildOverFakeDatabase:
@@ -1186,7 +1234,8 @@ class TestBuildOverFakeDatabase:
         not_matches = {"identifier-split", "typo-1word", "typo-2word", "phrase-unmatchable"}
         for raw in json.loads(out.read_text())["queries"]:
             if raw["kind"] in not_matches:
-                assert not harness.matches_document(conn, raw["query"], by_gold[raw["gold"]]), raw
+                gold_id = by_gold[raw["gold"]]
+                assert not harness.lexical_arm_can_reach(conn, raw["query"], gold_id), raw
 
     def test_same_seed_same_bytes_and_a_report_with_sha_seed_counts(
         self, tmp_path, monkeypatch, capsys

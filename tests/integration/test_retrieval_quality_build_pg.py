@@ -17,6 +17,7 @@ from pathlib import Path
 import pytest
 from sqlalchemy import text
 
+from cementic.search import RELAXED_TERM_SHARE, relaxed_tsquery
 from tests.integration.pg_helpers import cleanup_pg_tables, seed_active_vector_collection
 
 _ROOT = Path(__file__).resolve().parents[2]
@@ -75,6 +76,39 @@ def _gold_matches(conn, query: str, filename: str) -> bool:
             {"p": f"%/{filename}", "q": query},
         ).scalar()
     )
+
+
+#: The kinds whose gold the shipped lexical arm must not be able to return.
+UNREACHABLE = ("identifier-split", "typo-1word", "typo-2word", "phrase-unmatchable")
+
+
+def _arm_reaches(conn, query: str, filename: str) -> tuple[bool, bool]:
+    """Postgres's answer, written here and not through the harness.
+
+    (exact, relaxed): whether the document matches `plainto_tsquery`, and the
+    relaxed tsquery the typo fallback builds from the query's lexemes with the
+    src function it calls.
+    """
+    lexemes = [
+        row[0]
+        for row in conn.execute(
+            text("select lexeme from unnest(to_tsvector('english', :q))"), {"q": query}
+        )
+    ]
+    tsquery = relaxed_tsquery(lexemes, RELAXED_TERM_SHARE)
+    relaxed = False
+    if tsquery is not None:
+        relaxed = bool(
+            conn.execute(
+                text(
+                    "select exists (select 1 from chunks_v2 c join source_documents d "
+                    "on d.id = c.document_id where d.source_path like :p "
+                    "and to_tsvector('english', c.content) @@ cast(:t as tsquery))"
+                ),
+                {"p": f"%/{filename}", "t": tsquery},
+            ).scalar()
+        )
+    return _gold_matches(conn, query, filename), relaxed
 
 
 @pytest.fixture
@@ -138,9 +172,9 @@ def test_build_emits_every_a3_kind_with_gold_that_fts_cannot_match(built, pg_eng
     )
 
     with pg_engine.connect() as conn:
-        for kind in ("identifier-split", "typo-1word", "typo-2word", "phrase-unmatchable"):
-            for query in by_kind[kind]:
-                assert not _gold_matches(conn, query.query, query.gold), (kind, query)
+        for kind in UNREACHABLE:
+            for query in by_kind.get(kind, []):
+                assert _arm_reaches(conn, query.query, query.gold) == (False, False), (kind, query)
         # ... and each is not a trivially empty query either.
         for query in by_kind["typo-2word"]:
             assert len(query.query.split()) == 2
@@ -195,3 +229,21 @@ def test_paraphrase_answers_are_added_keyed_to_their_gold(built) -> None:
     assert added == [
         {"query": "something quite different", "gold": key[ids[0]], "kind": "paraphrase"}
     ]
+
+
+@pytest.mark.pg
+def test_a_phrase_the_relaxed_fallback_would_reach_is_rejected(built, pg_engine) -> None:
+    """Red test for the typo fallback: 3 of the 4 lexemes sit in the gold chunk."""
+    _run, _tmp, _capsys = built
+    frog = "2019-attention-based-frog-locomotion-study.pdf"
+    phrase = "novel efficient locomotion model"
+    with pg_engine.connect() as conn:
+        # The oracle's own check that the premise holds: exact fails, relaxed matches.
+        assert _arm_reaches(conn, phrase, frog) == (False, True)
+        doc_id = conn.execute(
+            text("select id from source_documents where source_path like :p"),
+            {"p": f"%/{frog}"},
+        ).scalar_one()
+        assert not harness.matches_document(conn, phrase, doc_id)
+        assert harness.lexical_arm_can_reach(conn, phrase, doc_id)
+        assert harness.build_unmatchable_set(conn, [(doc_id, f"/docs/{frog}")], 2) == []
