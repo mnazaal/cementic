@@ -2935,16 +2935,18 @@ def swapped_lexical_sql(variant: str) -> Iterator[None]:
     rebinding that name swaps the arm without editing `src/`. The shipped variant
     rebinds nothing: it is the production path itself.
     """
+    # getattr/setattr: `lexical_sql` is imported into `cementic.search`, not
+    # re-exported, so mypy's strict re-export check refuses the attribute form.
     builder = lexical_sql_for(variant)
-    if builder is search_module.lexical_sql:
+    original = getattr(search_module, "lexical_sql")  # noqa: B009
+    if builder is original:
         yield
         return
-    original = search_module.lexical_sql
-    search_module.lexical_sql = builder
+    setattr(search_module, "lexical_sql", builder)  # noqa: B010
     try:
         yield
     finally:
-        search_module.lexical_sql = original
+        setattr(search_module, "lexical_sql", original)  # noqa: B010
 
 
 def encode_rank(rank: float) -> int | str:
