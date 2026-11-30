@@ -257,6 +257,62 @@ class TestRankFiles:
         }
 
 
+class TestExplainWarmUp:
+    def test_each_query_runs_both_variants_twice_and_reports_the_second_pass(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        # Whichever variant runs first warms the pages the other reads; the
+        # first pass is run and discarded. Pin the statement count, not the
+        # printout, which a command without the warm-up prints identically.
+        from argparse import Namespace
+        from types import SimpleNamespace
+
+        statements: list[str] = []
+
+        class Conn:
+            def __enter__(self) -> "Conn":
+                return self
+
+            def __exit__(self, *_exc: object) -> None:
+                return None
+
+            def execute(self, statement: object, _params: object = None) -> list[tuple[str]]:
+                statements.append(str(statement))
+                return [("Execution Time: 1.0 ms",)]
+
+        config = SimpleNamespace(
+            database=SimpleNamespace(url="x"), search=SimpleNamespace(lexical_candidate_pool=9)
+        )
+        monkeypatch.setattr(harness, "guarded_config", lambda config_=None: config)
+        monkeypatch.setattr(
+            harness, "get_engine", lambda _url: SimpleNamespace(connect=lambda: Conn())
+        )
+        monkeypatch.setattr(
+            harness,
+            "active_revision",
+            lambda _conn, _collection: SimpleNamespace(
+                embedding_profile_id=1, chunk_profile_id=1, extractor_profile_id=1
+            ),
+        )
+        queries = tmp_path / "q.json"
+        queries.write_text(
+            json.dumps(
+                {
+                    "collection": "c",
+                    "queries": [
+                        {"query": "a", "gold": "g.pdf", "kind": "k"},
+                        {"query": "b", "gold": "g.pdf", "kind": "k"},
+                    ],
+                }
+            )
+        )
+        args = Namespace(queries=str(queries), sample=None, pool=None, plans=False)
+        assert harness.command_explain(args) == 0
+        explains = [s for s in statements if s.startswith("EXPLAIN (ANALYZE, BUFFERS)")]
+        assert len(explains) == 2 * 2 * 2  # queries x passes x variants
+        assert capsys.readouterr().out.count("\nk ") == 2  # one reported row per query
+
+
 class TestComparableRankFiles:
     BASE = {"variant": "shipped", "queries": "q.json", "depth": 50, "lexical_pool": 2000}
 

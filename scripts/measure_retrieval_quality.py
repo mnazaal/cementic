@@ -907,27 +907,57 @@ def parse_kinds(spec: str) -> tuple[str, ...]:
     return tuple(kinds)
 
 
-def is_control_build(kinds: tuple[str, ...], seed: int) -> bool:
+#: The size and collection `eval/queries.json` was drawn with (its own header
+#: and its 60 queries per kind).
+CONTROL_N = 60
+CONTROL_COLLECTION = "papers"
+
+
+def is_control_build(
+    kinds: tuple[str, ...],
+    seed: int,
+    *,
+    n: int = CONTROL_N,
+    collection: str = CONTROL_COLLECTION,
+) -> bool:
     """Whether a build is the one that made `eval/queries.json` (pure).
 
-    Exactly the legacy kinds at the default seed. Any other kinds or seed would
-    write a different set under the control's name.
+    Exactly the legacy kinds, at the default seed, size and collection. Any
+    other draw would write a different set under the control's name.
     """
-    return set(kinds) == set(LEGACY_KINDS) and seed == SEED
+    return (
+        set(kinds) == set(LEGACY_KINDS)
+        and seed == SEED
+        and n == CONTROL_N
+        and collection == CONTROL_COLLECTION
+    )
 
 
-def default_output(kinds: tuple[str, ...], seed: int = SEED) -> Path:
+def default_output(
+    kinds: tuple[str, ...],
+    seed: int = SEED,
+    *,
+    n: int = CONTROL_N,
+    collection: str = CONTROL_COLLECTION,
+) -> Path:
     """Where a build writes by default (pure).
 
     The control build keeps the checked-in control path. Anything else goes
     outside the repo (decision 2026-11-26, "Outside the repo").
     """
-    if is_control_build(kinds, seed):
+    if is_control_build(kinds, seed, n=n, collection=collection):
         return Path("eval/queries.json")
     return Path(HARD_OUT_DIR).expanduser() / "hard-queries.json"
 
 
-def check_output_path(path: Path, kinds: tuple[str, ...], seed: int) -> None:
+def check_output_path(
+    path: Path,
+    kinds: tuple[str, ...],
+    seed: int,
+    *,
+    n: int = CONTROL_N,
+    collection: str = CONTROL_COLLECTION,
+) -> None:
     """Refuse any output inside the repository but the control file's own build (pure).
 
     The repository is public and the A3 sets hold library titles, so nothing
@@ -936,11 +966,12 @@ def check_output_path(path: Path, kinds: tuple[str, ...], seed: int) -> None:
     """
     control = Path(__file__).resolve().parents[1] / "eval" / "queries.json"
     if path.expanduser().resolve() == control:
-        if is_control_build(kinds, seed):
+        if is_control_build(kinds, seed, n=n, collection=collection):
             return
         raise ValueError(
             "eval/queries.json is the control for every historical number and is only "
-            f"rebuilt by exactly the kinds {', '.join(LEGACY_KINDS)} at the default seed; "
+            f"rebuilt by exactly the kinds {', '.join(LEGACY_KINDS)} at the default seed, "
+            f"-n {CONTROL_N} and collection {CONTROL_COLLECTION!r}; "
             "write other builds elsewhere (default: ~/.local/share/cementic/eval/)"
         )
     if inside_repo(path):
@@ -1943,9 +1974,17 @@ def build_unmatchable_set(conn: Connection, docs: list[tuple[int, str]], n: int)
 def command_build(args: argparse.Namespace) -> int:
     try:
         kinds = parse_kinds(args.kinds)
-        out = Path(args.out) if args.out else default_output(kinds, args.seed)
+        draw = {"n": args.n, "collection": args.collection}
+        out = Path(args.out) if args.out else default_output(kinds, args.seed, **draw)
         out = out.expanduser()
-        check_output_path(out, kinds, args.seed)
+        check_output_path(out, kinds, args.seed, **draw)
+        # The default A3 file is untracked: overwriting it silently would lose
+        # its paraphrases and the SHA-256 PLAN.md records. Naming it is consent.
+        if not args.out and out.exists() and not is_control_build(kinds, args.seed, **draw):
+            raise ValueError(
+                f"{out} already exists and holds a built set; pass -o {out} to replace "
+                "it, or -o another path"
+            )
     except ValueError as error:
         print(str(error), file=sys.stderr)
         return 1

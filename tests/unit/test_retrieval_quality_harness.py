@@ -1065,6 +1065,44 @@ class TestHardKinds:
             with pytest.raises(ValueError, match="control"):
                 harness.check_output_path(control, kinds, seed)
 
+    def test_the_control_needs_its_size_and_collection_too(self) -> None:
+        # `build -n 20` from the repo root must not replace the 60-per-kind
+        # control under its own name, nor a build of another collection.
+        control = _ROOT_DIR / "eval" / "queries.json"
+        for spec in ({"n": 20}, {"collection": "other"}):
+            with pytest.raises(ValueError, match="control"):
+                harness.check_output_path(control, harness.LEGACY_KINDS, harness.SEED, **spec)
+            assert "/.local/share/cementic/eval/" in str(
+                harness.default_output(harness.LEGACY_KINDS, harness.SEED, **spec)
+            )
+        harness.check_output_path(
+            control, harness.LEGACY_KINDS, harness.SEED, n=60, collection="papers"
+        )
+
+    def test_build_will_not_overwrite_an_existing_default_set(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        # The default A3 file is untracked: a side build overwriting it would
+        # lose the paraphrases and the SHA-256 PLAN.md recorded for it.
+        from types import SimpleNamespace
+
+        monkeypatch.setattr(harness, "HARD_OUT_DIR", str(tmp_path))
+        existing = tmp_path / "hard-queries.json"
+        existing.write_text("{}")
+        (tmp_path / "hard-queries.paraphrase-key.json").write_text("{}")
+
+        def no_database(*_args: object) -> None:
+            raise AssertionError("refused builds must not reach the database")
+
+        monkeypatch.setattr(harness, "guarded_config", no_database)
+        args = SimpleNamespace(
+            collection="papers", n=2, out=None, kinds="title", seed=harness.SEED
+        )
+        assert harness.command_build(args) == 1
+        assert "-o" in capsys.readouterr().err
+        assert existing.read_text() == "{}"
+        assert (tmp_path / "hard-queries.paraphrase-key.json").exists()
+
     def test_any_other_path_inside_the_repo_is_refused(self) -> None:
         for kinds in (harness.LEGACY_KINDS, harness.BUILD_KINDS):
             for path in (
@@ -1344,13 +1382,21 @@ class TestBuildOverFakeDatabase:
         fake = SimpleNamespace(database=SimpleNamespace(url="fake"))
         monkeypatch.setattr(harness, "get_config", lambda: fake)
         # The read-only guard rewrites a real URL; the engine here is a
-        # stand-in, so there is nothing to guard. The guard has its own tests.
-        monkeypatch.setattr(harness, "guarded_config", lambda config=None: fake)
+        # stand-in, so the stub returns the fake. It records the call, so the
+        # tests still pin that build goes through the guard.
+        self.guarded = False
+
+        def guarded_config(config: object = None) -> object:
+            self.guarded = True
+            return fake
+
+        monkeypatch.setattr(harness, "guarded_config", guarded_config)
         monkeypatch.setattr(harness, "get_engine", lambda _url: FakeEngine())
         args = SimpleNamespace(
             collection="papers", n=2, out=str(tmp_path / out), kinds=self.KINDS, seed=seed
         )
         assert harness.command_build(args) == 0
+        assert self.guarded, "build must open its connection through the read-only guard"
         return tmp_path / out
 
     def test_every_a3_kind_is_emitted_with_the_right_gold(self, tmp_path, monkeypatch) -> None:
