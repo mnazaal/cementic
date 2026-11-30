@@ -719,6 +719,44 @@ and uses the live daemon on port 11555.
 3. `score` every set; `arms`; `ties`; `explain`.
 4. Each variant scored on the same files; `ablate` offline.
 
+**Phase 2 pre-registration, 2026-11-30** (agent-written and committed before
+any Phase 2 number; the rule itself is the user's, decision log "the Wave A
+adoption rule's metric"). Files: the control `eval/queries.json` (360) and
+the A3 set `hard-queries.json` (built at the default seed, `-n 60`), each
+scored per variant with `--ranks-out`; every verdict comes from ONE pooled
+`pair ... --also ...` or `ablate -a ... -a ...` call (depth 10).
+- **Oracle check, first.** On the lexically unreachable kinds
+  (`identifier-split`, `typo-1word`, `typo-2word`, `phrase-unmatchable`),
+  `lexical_only` recall@10 must be exactly 0, by construction. Anything
+  above 0 means the builder or its predicate is broken. No verdict is then
+  read off the A3 set.
+- **A5, tie order.** Prediction: PASS, with the pooled win almost entirely
+  from rare-token, as on the stale cache, and little movement elsewhere.
+  *Rival:* rare-token is answerable by construction. A PASS that rests on it
+  alone is reported as such beside the verdict. Decision: the rule.
+- **C7, scoped lexical arm.** Prediction: FAIL, with near-zero movement. The
+  corpus has one collection, so starvation needs superseded revisions'
+  chunks to fill the pool. `explain` is predicted to keep GIN access.
+  Decision: the rule, and a production fix only if `explain` also shows GIN
+  kept and no new SEQ.
+- **D10, lexical secondary key.** `ties` is predicted to confirm ties: fewer
+  distinct ranks than matches on rare-token and the typo kinds. The variant is
+  predicted to move queries in both directions about equally, so FAIL.
+  *Conflict, for the user before Phase 3:* D10's own entry wants the key for
+  reproducibility, not recall, and under this rule it would not ship.
+- **A4, single-word typos (descriptive; agent-proposed threshold, for
+  review).** Prediction: shipped recall@10 on `typo-1word` is between 0.2 and
+  0.6, about `vector_only`'s, because the lexical arm cannot reach the gold.
+  Decision: if shipped recall@10 on `typo-1word` or `typo-2word` is below
+  0.8 (clean rare tokens score 0.983), an edit-distance fallback becomes a new
+  lane, measured as a variant under the rule. Otherwise the limit is
+  documented.
+- **A2's phrase question (descriptive).** On `phrase-unmatchable`, predicted
+  `vector_only` ≈ shipped, with `lexical_only` at 0. This shows only that
+  vector lead is right where the text config cannot match. How often real
+  typed phrases fall on either side is a property of the user's queries,
+  which no constructed set measures.
+
 *Phase 3 — decisions and fixes.* Each verdict is written here, under its item,
 against its rule. Passing items get production fixes in parallel reviewed
 lanes, then a merge and a service restart. A live re-score then checks that
