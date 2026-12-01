@@ -898,6 +898,27 @@ class TestIdentifierCandidates:
             "BetaNet",
         ]
 
+    @pytest.mark.parametrize(
+        "token",
+        [
+            "FA9550-21-1-005",  # grant number
+            "claude-3-7-sonnet-20250219",  # dated model id
+            "A100-PCIe-80GB",  # mostly digits
+            "hDEnciXkxNzjEimhXuUDe7AXT0eIlRu",  # encoded garbage, many parts
+            "CLaboratory",  # one-letter part
+            "CACTUs",  # plural tail split off an acronym
+            "CapSNARKs",
+        ],
+    )
+    def test_drops_tokens_nobody_types_as_an_identifier(self, token: str) -> None:
+        assert harness.identifier_candidates(f"see {token} here") == []
+
+    @pytest.mark.parametrize(
+        "token", ["InstantNGP", "MuZero", "InceptionResNetV2", "BERTScore", "non_commercial"]
+    )
+    def test_keeps_identifiers_a_person_types(self, token: str) -> None:
+        assert harness.identifier_candidates(f"see {token} here") == [token]
+
 
 class TestCorruptWord:
     def test_is_deterministic_for_a_seed_and_differs_from_the_word(self) -> None:
@@ -961,6 +982,30 @@ class TestNormalizeMangled:
 
     def test_collapses_whitespace_and_newlines(self) -> None:
         assert harness.normalize_mangled("plain  words\nhere") == "plain words here"
+
+    def test_keeps_the_hyphen_for_a_break_it_is_told_is_a_compound(self) -> None:
+        raw = "training a physics-\nconstrained model"
+        assert harness.normalize_mangled(raw) == "training a physicsconstrained model"
+        kept = harness.normalize_mangled(raw, frozenset({("physics", "constrained")}))
+        assert kept == "training a physics-constrained model"
+
+    def test_a_soft_hyphen_can_be_kept_as_a_compound_hyphen(self) -> None:
+        raw = "build the maximum­weight tree"
+        kept = harness.normalize_mangled(raw, frozenset({("maximum", "weight")}))
+        assert kept == "build the maximum-weight tree"
+
+
+class TestBreakJoins:
+    def test_lists_each_break_the_normalization_would_join(self) -> None:
+        raw = "max- imizing a physics-\nconstrained ef­ficient model"
+        assert harness.break_joins(raw) == [
+            ("max", "imizing"),
+            ("physics", "constrained"),
+            ("ef", "ficient"),
+        ]
+
+    def test_skips_breaks_that_stay_hyphenated_and_ligatures(self) -> None:
+        assert harness.break_joins("pre- and post-training eﬃcient") == []
 
 
 class TestMangledPhraseCandidates:
@@ -1286,6 +1331,8 @@ FAKE_CORPUS = {
         "Isobar spacing varies by region and season.",
         "Calibration of the barometric ensemble uses historical isobar records.",
         "Humidity sensors drift slowly over several seasons of deployment.",
+        # Attests the joined `maximizing` outside the document that breaks it.
+        "Maximizing forecast skill needs calibrated sensors.",
     ],
 }
 
@@ -1367,6 +1414,42 @@ class FakeEngine:
 
 
 FROG = 2  # the "efficient locomotion" document in FAKE_CORPUS
+QUIXOTIC = 1  # the "max- imizing" document in FAKE_CORPUS
+
+
+class TestResolveBreakJoins:
+    """A break is joined or kept hyphenated by what other documents spell."""
+
+    def with_chunks(self, *chunks: str) -> FakeConnection:
+        conn = FakeConnection()
+        conn.docs[9] = ("/docs/other.pdf", list(chunks))
+        return conn
+
+    def test_joins_when_only_the_joined_word_is_attested_elsewhere(self) -> None:
+        conn = FakeConnection()  # the weather document spells `Maximizing`
+        assert harness.resolve_break_joins(conn, "max- imizing the likelihood", QUIXOTIC) == (
+            frozenset()
+        )
+
+    def test_keeps_the_hyphen_when_only_the_compound_is_attested(self) -> None:
+        conn = self.with_chunks("A physics-constrained solver.")
+        raw = "training a physics-\nconstrained model"
+        compounds = harness.resolve_break_joins(conn, raw, QUIXOTIC)
+        assert compounds == frozenset({("physics", "constrained")})
+        assert harness.normalize_mangled(raw, compounds) == "training a physics-constrained model"
+
+    def test_refuses_when_neither_form_is_attested(self) -> None:
+        conn = FakeConnection()
+        assert harness.resolve_break_joins(conn, "a quasi- zorblike field", QUIXOTIC) is None
+
+    def test_the_gold_document_itself_does_not_attest(self) -> None:
+        conn = FakeConnection()
+        path, chunks = conn.docs[QUIXOTIC]
+        conn.docs[QUIXOTIC] = (path, [*chunks, "Quasi zorblike fields recur."])
+        assert harness.resolve_break_joins(conn, "a quasi- zorblike field", QUIXOTIC) is None
+
+    def test_a_ligature_only_span_needs_no_lookup(self) -> None:
+        assert harness.resolve_break_joins(FakeConnection(), "eﬃcient model", FROG) == frozenset()
 
 
 class TestLexicalArmCanReach:

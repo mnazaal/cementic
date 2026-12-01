@@ -54,6 +54,8 @@ CORPUS: dict[str, list[str]] = {
         "Isobar spacing varies by region and season.",
         "Calibration of the barometric ensemble uses historical isobar records.",
         "Humidity sensors drift slowly over several seasons of deployment.",
+        # Attests the joined `maximizing` outside the document that breaks it.
+        "Maximizing forecast skill needs calibrated sensors.",
     ],
     "2020-sparse-coral-reef-recovery-rates.pdf": [
         "Abstract. Coral recovery after bleaching events.",
@@ -252,3 +254,43 @@ def test_a_phrase_the_relaxed_fallback_would_reach_is_rejected(built, pg_engine)
         assert not harness.matches_document(conn, phrase, doc_id)
         assert harness.lexical_arm_can_reach(conn, phrase, doc_id)
         assert harness.build_unmatchable_set(conn, [(doc_id, f"/docs/{frog}")], 2) == []
+
+
+@pytest.mark.pg
+def test_a_break_is_resolved_by_what_other_documents_spell(built, pg_engine, pg_session) -> None:
+    """Postgres's parser decides: `physics-constrained` is a compound lexeme of its own.
+
+    Text spelling the words apart does not attest the hyphenated form, so a
+    break is kept hyphenated only once some other document spells it that way.
+    """
+    _run, _tmp, _capsys = built
+    raw = "training a physics-\nconstrained model"
+    seed_active_vector_collection(
+        pg_session,
+        collection="papers",
+        source_path="/docs/2016-apart.pdf",
+        chunks=[("Physics constrained by symmetry.", VEC)],
+        status="superseded",
+    )
+    pg_session.commit()
+    with pg_engine.connect() as conn:
+        gold = conn.execute(
+            text("select id from source_documents where source_path like :p"),
+            {"p": "%/2021-zorbulating-gradient-quixotic-networks.pdf"},
+        ).scalar_one()
+        assert harness.resolve_break_joins(conn, raw, gold) is None
+    seed_active_vector_collection(
+        pg_session,
+        collection="papers",
+        source_path="/docs/2017-compound.pdf",
+        chunks=[("A physics-constrained solver.", VEC)],
+        status="superseded",
+    )
+    pg_session.commit()
+    with pg_engine.connect() as conn:
+        assert harness.resolve_break_joins(conn, raw, gold) == frozenset(
+            {("physics", "constrained")}
+        )
+        assert harness.resolve_break_joins(conn, "max- imizing the likelihood", gold) == (
+            frozenset()
+        )

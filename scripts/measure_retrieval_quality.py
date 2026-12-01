@@ -631,17 +631,45 @@ def split_identifier(token: str) -> str | None:
     return " ".join(p.lower() for p in parts)
 
 
+#: Identifier parts beyond this are encoded data (base64, hashes), not a name.
+IDENTIFIER_MAX_PARTS = 4
+#: An acronym whose plural `s` the acronym rule splits off: `CACTUs` -> `cact us`.
+ACRONYM_PLURAL_RE = re.compile(r"[A-Z]{2}[a-z](?![a-z])")
+
+
+def is_typed_identifier(token: str) -> bool:
+    """Whether a person would type `token` split as an identifier (pure).
+
+    Rejected, each seen in the 2026-11-30 build: grant numbers, DOIs and dates
+    (an all-digit part of four or more digits, or digits over a third of the
+    characters), encoded data (more than `IDENTIFIER_MAX_PARTS` parts), a
+    one-letter part (`CLaboratory` -> `c laboratory`), and an acronym's plural
+    split off (`CACTUs`).
+    """
+    parts = [p for p in IDENTIFIER_BOUNDARY_RE.split(token) if p]
+    alnum = [c for c in token if c.isalnum()]
+    digits = sum(c.isdigit() for c in alnum)
+    return not (
+        len(parts) > IDENTIFIER_MAX_PARTS
+        or any(len(p) == 1 for p in parts)
+        or any(p.isdigit() and len(p) >= 4 for p in parts)
+        or digits * 3 > len(alnum)
+        or ACRONYM_PLURAL_RE.search(token)
+    )
+
+
 def identifier_candidates(chunk: str) -> list[str]:
     """Identifier-shaped tokens in a chunk, longest first then alphabetical (pure).
 
     Camel-case and underscore-joined tokens qualify; a hyphenated token only
     when it carries a capital or a digit (`T5-base`), because `well-known` is
-    a word. The order is explicit: iterating a set varies with the process's
-    hash seed, and the build must be reproducible.
+    a word. Tokens `is_typed_identifier` rejects are left out. The order is
+    explicit: iterating a set varies with the process's hash seed, and the
+    build must be reproducible.
     """
     found: set[str] = set()
     for token in IDENTIFIER_TOKEN_RE.findall(chunk):
-        if split_identifier(token) is None:
+        if split_identifier(token) is None or not is_typed_identifier(token):
             continue
         camel = bool(CAMEL_BOUNDARY_RE.search(token))
         hyphen_id = "-" in token and any(c.isupper() or c.isdigit() for c in token)
@@ -716,13 +744,40 @@ LIGATURES = "".join(chr(c) for c in range(0xFB00, 0xFB07))
 MANGLE_SQL_RE = f"[{SOFT_HYPHEN}{LIGATURES}]|[[:alpha:]]-[[:space:]]+[[:alpha:]]"
 
 
-def normalize_mangled(raw: str) -> str:
+def _as_line_breaks(raw: str) -> str:
+    """Ligatures expanded (NFKC) and each soft hyphen made a line-break hyphen (pure)."""
+    return unicodedata.normalize("NFKC", raw).replace(SOFT_HYPHEN, "-\n")
+
+
+def break_joins(raw: str) -> list[tuple[str, str]]:
+    """(left, right) for each break `normalize_mangled` would join, in order (pure).
+
+    A break is a line-break hyphen or a soft hyphen. Breaks `dehyphenate`
+    keeps hyphenated (a function-word continuation, a compound prefix) are
+    left out. Whether a join is right is a corpus question, not decided here:
+    `physics-\\nconstrained` joins to a word nobody types.
+    """
+    return [
+        (m.group("left"), m.group("right"))
+        for m in HYPHEN_BREAK_RE.finditer(_as_line_breaks(raw))
+        if "-" not in dehyphenate(m.group(0))
+    ]
+
+
+def normalize_mangled(raw: str, compounds: frozenset[tuple[str, str]] = frozenset()) -> str:
     """The text a person would type for a span the extractor mangled (pure).
 
-    Soft hyphens deleted, ligatures expanded (NFKC), line-break hyphens joined
-    by `dehyphenate` (which leaves real compounds alone), whitespace collapsed.
+    Ligatures expanded (NFKC); a break listed in `compounds` keeps its hyphen
+    (`physics-constrained`); the other line-break and soft hyphens are joined
+    by `dehyphenate` (which leaves function-word continuations and compound
+    prefixes alone); whitespace collapsed.
     """
-    cleaned = unicodedata.normalize("NFKC", raw.replace(SOFT_HYPHEN, ""))
+
+    def keep(match: re.Match[str]) -> str:
+        left, right = match.group("left"), match.group("right")
+        return f"{left}-{right}" if (left, right) in compounds else match.group(0)
+
+    cleaned = HYPHEN_BREAK_RE.sub(keep, _as_line_breaks(raw))
     return " ".join(dehyphenate(cleaned).split())
 
 
@@ -1922,6 +1977,33 @@ def build_typo_two_set(
     return out
 
 
+def attested_elsewhere(conn: Connection, word: str, doc_id: int) -> bool:
+    """Whether a document other than `doc_id` matches `word` lexically (shell)."""
+    return any(d != doc_id for d in matching_document_ids(conn, word, MATCH_PROBE_ROWS))
+
+
+def resolve_break_joins(
+    conn: Connection, raw: str, doc_id: int
+) -> frozenset[tuple[str, str]] | None:
+    """Which of `raw`'s breaks are real compounds, by what other documents spell (shell).
+
+    For each break `break_joins` lists, the joined form (`maximizing`) and the
+    hyphenated one (`physics-constrained`) are each looked up in documents
+    other than the gold, which holds only the broken form. Exactly one attested
+    decides it; neither or both is a guess, and the candidate is refused (None).
+    Returns the breaks to keep hyphenated, for `normalize_mangled`.
+    """
+    compounds: set[tuple[str, str]] = set()
+    for left, right in break_joins(raw):
+        joined = attested_elsewhere(conn, left + right, doc_id)
+        hyphenated = attested_elsewhere(conn, f"{left}-{right}", doc_id)
+        if joined == hyphenated:
+            return None
+        if hyphenated:
+            compounds.add((left, right))
+    return frozenset(compounds)
+
+
 def build_unmatchable_set(conn: Connection, docs: list[tuple[int, str]], n: int) -> list[Query]:
     """`phrase-unmatchable`: a phrase the stored text spells in a way FTS cannot match (shell).
 
@@ -1950,8 +2032,12 @@ def build_unmatchable_set(conn: Connection, docs: list[tuple[int, str]], n: int)
         candidates: list[tuple[str, str]] = []
         for (chunk,) in rows:
             candidates.extend(mangled_phrase_candidates(chunk))
-        for raw, clean in candidates[:12]:
+        for raw, _joined in candidates[:12]:
             tried += 1
+            compounds = resolve_break_joins(conn, raw, doc_id)
+            if compounds is None:
+                continue
+            clean = normalize_mangled(raw, compounds)
             if not matches_document(conn, raw, doc_id) or lexical_arm_can_reach(
                 conn, clean, doc_id
             ):
