@@ -641,19 +641,23 @@ def is_typed_identifier(token: str) -> bool:
     """Whether a person would type `token` split as an identifier (pure).
 
     Rejected, each seen in the 2026-11-30 build: grant numbers, DOIs and dates
-    (an all-digit part of four or more digits, or digits over a third of the
-    characters), encoded data (more than `IDENTIFIER_MAX_PARTS` parts), a
-    one-letter part (`CLaboratory` -> `c laboratory`), and an acronym's plural
-    split off (`CACTUs`).
+    (a run of four or more digits), encoded data (more than
+    `IDENTIFIER_MAX_PARTS` parts), a one-letter fragment a case split cuts off
+    (`CLaboratory` -> `c laboratory`), and an acronym's plural split off
+    (`CACTUs`). A one-character part between separators stays: `GPT-4`,
+    `ROUGE-L`.
     """
     parts = [p for p in IDENTIFIER_BOUNDARY_RE.split(token) if p]
-    alnum = [c for c in token if c.isalnum()]
-    digits = sum(c.isdigit() for c in alnum)
+    case_fragments = [
+        p
+        for segment in re.split(r"[-_]", token)
+        for p in IDENTIFIER_BOUNDARY_RE.split(segment)
+        if len(IDENTIFIER_BOUNDARY_RE.split(segment)) > 1
+    ]
     return not (
         len(parts) > IDENTIFIER_MAX_PARTS
-        or any(len(p) == 1 for p in parts)
-        or any(p.isdigit() and len(p) >= 4 for p in parts)
-        or digits * 3 > len(alnum)
+        or any(len(p) == 1 and p.isalpha() for p in case_fragments)
+        or re.search(r"\d{4}", token)
         or ACRONYM_PLURAL_RE.search(token)
     )
 
@@ -745,14 +749,19 @@ MANGLE_SQL_RE = f"[{SOFT_HYPHEN}{LIGATURES}]|[[:alpha:]]-[[:space:]]+[[:alpha:]]
 
 
 def _as_line_breaks(raw: str) -> str:
-    """Ligatures expanded (NFKC) and each soft hyphen made a line-break hyphen (pure)."""
-    return unicodedata.normalize("NFKC", raw).replace(SOFT_HYPHEN, "-\n")
+    """Soft hyphens deleted, ligatures expanded (NFKC) (pure).
+
+    A soft hyphen marks a break point inside one word, never a compound's
+    hyphen, so deleting it is always right; only hard line-break hyphens are
+    ambiguous.
+    """
+    return unicodedata.normalize("NFKC", raw.replace(SOFT_HYPHEN, ""))
 
 
 def break_joins(raw: str) -> list[tuple[str, str]]:
-    """(left, right) for each break `normalize_mangled` would join, in order (pure).
+    """(left, right) for each line-break hyphen `normalize_mangled` would join (pure).
 
-    A break is a line-break hyphen or a soft hyphen. Breaks `dehyphenate`
+    Soft hyphens are not breaks here: they are deleted. Breaks `dehyphenate`
     keeps hyphenated (a function-word continuation, a compound prefix) are
     left out. Whether a join is right is a corpus question, not decided here:
     `physics-\\nconstrained` joins to a word nobody types.
@@ -767,8 +776,8 @@ def break_joins(raw: str) -> list[tuple[str, str]]:
 def normalize_mangled(raw: str, compounds: frozenset[tuple[str, str]] = frozenset()) -> str:
     """The text a person would type for a span the extractor mangled (pure).
 
-    Ligatures expanded (NFKC); a break listed in `compounds` keeps its hyphen
-    (`physics-constrained`); the other line-break and soft hyphens are joined
+    Soft hyphens deleted, ligatures expanded (NFKC); a line-break hyphen listed
+    in `compounds` keeps its hyphen (`physics-constrained`); the others are joined
     by `dehyphenate` (which leaves function-word continuations and compound
     prefixes alone); whitespace collapsed.
     """

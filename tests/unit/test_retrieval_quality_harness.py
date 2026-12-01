@@ -903,7 +903,6 @@ class TestIdentifierCandidates:
         [
             "FA9550-21-1-005",  # grant number
             "claude-3-7-sonnet-20250219",  # dated model id
-            "A100-PCIe-80GB",  # mostly digits
             "hDEnciXkxNzjEimhXuUDe7AXT0eIlRu",  # encoded garbage, many parts
             "CLaboratory",  # one-letter part
             "CACTUs",  # plural tail split off an acronym
@@ -914,7 +913,18 @@ class TestIdentifierCandidates:
         assert harness.identifier_candidates(f"see {token} here") == []
 
     @pytest.mark.parametrize(
-        "token", ["InstantNGP", "MuZero", "InceptionResNetV2", "BERTScore", "non_commercial"]
+        "token",
+        [
+            "InstantNGP",
+            "MuZero",
+            "InceptionResNetV2",
+            "BERTScore",
+            "non_commercial",
+            "CIFAR-100",
+            "VGG-16",
+            "GPT-4",
+            "ROUGE-L",
+        ],
     )
     def test_keeps_identifiers_a_person_types(self, token: str) -> None:
         assert harness.identifier_candidates(f"see {token} here") == [token]
@@ -989,20 +999,22 @@ class TestNormalizeMangled:
         kept = harness.normalize_mangled(raw, frozenset({("physics", "constrained")}))
         assert kept == "training a physics-constrained model"
 
-    def test_a_soft_hyphen_can_be_kept_as_a_compound_hyphen(self) -> None:
-        raw = "build the maximum­weight tree"
-        kept = harness.normalize_mangled(raw, frozenset({("maximum", "weight")}))
-        assert kept == "build the maximum-weight tree"
+    @pytest.mark.parametrize(
+        ("raw", "clean"),
+        [
+            ("with­in the model", "within the model"),
+            ("op­ti­miza­tion of large models", "optimization of large models"),
+        ],
+    )
+    def test_a_soft_hyphen_is_always_deleted(self, raw: str, clean: str) -> None:
+        assert harness.normalize_mangled(raw) == clean
+        assert harness.break_joins(raw) == []
 
 
 class TestBreakJoins:
     def test_lists_each_break_the_normalization_would_join(self) -> None:
         raw = "max- imizing a physics-\nconstrained ef­ficient model"
-        assert harness.break_joins(raw) == [
-            ("max", "imizing"),
-            ("physics", "constrained"),
-            ("ef", "ficient"),
-        ]
+        assert harness.break_joins(raw) == [("max", "imizing"), ("physics", "constrained")]
 
     def test_skips_breaks_that_stay_hyphenated_and_ligatures(self) -> None:
         assert harness.break_joins("pre- and post-training eﬃcient") == []
@@ -1345,6 +1357,10 @@ def _words(value: str) -> set[str]:
     return set(_re.findall(r"[^\W_]+", value.lower()))
 
 
+def _compounds(value: str) -> set[str]:
+    return set(_re.findall(r"[^\W_]+(?:-[^\W_]+)+", value.lower()))
+
+
 class FakeResult:
     def __init__(self, rows: list[tuple]) -> None:
         self.rows = rows
@@ -1371,8 +1387,10 @@ class FakeConnection:
         return None
 
     def _matches(self, chunk: str, query: str) -> bool:
-        wanted = _words(query)
-        return bool(wanted) and wanted <= _words(chunk)
+        # Like Postgres's parser, a hyphenated word is also a token of its own,
+        # so `physics-constrained` is not matched by the words spelled apart.
+        wanted = _words(query) | _compounds(query)
+        return bool(wanted) and wanted <= _words(chunk) | _compounds(chunk)
 
     def execute(self, statement, params: dict | None = None) -> FakeResult:
         sql, p = str(statement), params or {}
@@ -1445,8 +1463,15 @@ class TestResolveBreakJoins:
     def test_the_gold_document_itself_does_not_attest(self) -> None:
         conn = FakeConnection()
         path, chunks = conn.docs[QUIXOTIC]
-        conn.docs[QUIXOTIC] = (path, [*chunks, "Quasi zorblike fields recur."])
+        conn.docs[QUIXOTIC] = (path, [*chunks, "A quasi-zorblike field recurs."])
         assert harness.resolve_break_joins(conn, "a quasi- zorblike field", QUIXOTIC) is None
+        assert harness.resolve_break_joins(
+            self.with_chunks("A quasi-zorblike field."), "a quasi- zorblike field", QUIXOTIC
+        ) == frozenset({("quasi", "zorblike")})
+
+    def test_words_spelled_apart_do_not_attest_the_compound(self) -> None:
+        conn = self.with_chunks("Physics constrained by symmetry.")
+        assert harness.resolve_break_joins(conn, "a physics-\nconstrained model", QUIXOTIC) is None
 
     def test_a_ligature_only_span_needs_no_lookup(self) -> None:
         assert harness.resolve_break_joins(FakeConnection(), "eﬃcient model", FROG) == frozenset()
