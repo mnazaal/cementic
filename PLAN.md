@@ -6,28 +6,19 @@
 **Corrected 2026-12-01** (the Phase 2 runs finished this session; the lines
 below replace the 2026-11-30 entry point, runs table and open decisions).
 
-**Entry point:** Wave A, Phase 2 is read. Read "Phase 2 verdicts, 2026-12-01"
-under "Wave A", then:
-1. Integrate `claude/a3-builder-fix` (`2fe1f53` builder fix, then the docs
-   commit) once its independent review is repaired. The user fast-forwards
-   `main`.
-2. From the main checkout, rebuild the two fixed kinds at the default seed
-   into a new file (the registered file and its SHA stay), then `arms` and
-   `ablate` it, and read it descriptively (the rule in the verdicts block):
-   ```
-   uv run python scripts/measure_retrieval_quality.py build --kinds identifier-split,phrase-unmatchable -o /u/71/ibrahin1/unix/.local/share/cementic/eval/hard-queries-rebuilt.json
-   uv run python scripts/measure_retrieval_quality.py arms -q /u/71/ibrahin1/unix/.local/share/cementic/eval/hard-queries-rebuilt.json -o /u/71/ibrahin1/unix/.cache/cementic-phase2/arms-rebuilt.json
-   uv run python scripts/measure_retrieval_quality.py ablate -a /u/71/ibrahin1/unix/.cache/cementic-phase2/arms-rebuilt.json
-   ```
-3. Phase 3: production fixes for A5 (tie order) and D10 (secondary key), and a
-   new edit-distance lane for A4, each test-first in its own reviewed lane.
+**Entry point:** Wave A, Phase 2 is done, rebuild included. Read "Phase 2
+verdicts, 2026-12-01" under "Wave A", then start Phase 3: production fixes for
+A5 (tie order in `combine`) and D10 (lexical secondary key), and a new
+edit-distance lane for A4, each test-first in its own reviewed lane. Phase 3
+ends with a merge, a service restart, and a live re-score checking that the
+deployed code matches the variant.
 
 **State:**
 - Runs: all Phase 2 runs are done; files and logs in `~/.cache/cementic-phase2/`.
   `LOG.md` does not exist in this repo; results live under their items here.
 - `src/` is unchanged since `e7c5cb5`. The service runs it and needs no restart.
-- Agent commits are made in the clone `~/.cache/cementic-a3fix3` on
-  `claude/a3-builder-fix`. The clone `~/.cache/cementic-phase2-docs` is gone.
+- Agent commits are made in the clone `~/.cache/cementic-a3fix3`
+  (`claude/a3-builder-fix` is merged; docs go on a fresh `claude/*` branch). The clone `~/.cache/cementic-phase2-docs` is gone.
 
 **Environment quirks (agent sessions):**
 - **Sandbox exclusion.** The live script runs outside the sandbox only as the
@@ -59,8 +50,8 @@ under "Wave A", then:
 **Resume checks:**
 ```
 git -C ~/projects/cementic log -1 --oneline main            # expect 7009de0 or later
-git -C ~/.cache/cementic-a3fix3 log --oneline -3 claude/a3-builder-fix
-sha256sum ~/.local/share/cementic/eval/hard-queries.json    # 5724f927...2a5e94f until the rebuild
+git -C ~/projects/cementic branch --no-merged main           # agent branches still to integrate
+sha256sum ~/.local/share/cementic/eval/hard-queries*.json   # registered 5724f927...2a5e94f; rebuilt 2d9ff801...78f52d
 ls ~/.cache/cementic-phase2/ ~/.cache/cementic-phase2/logs/ # 6 ranks files, 2 arms files, logs
 cementic status && cementic doctor                          # run bare; expect workers running, doctor ok
 ```
@@ -842,7 +833,28 @@ pooled. Ranks files and full output: `~/.cache/cementic-phase2/`, logs under
   reviewer observed that a kept compound hyphen leaves the gold holding n-1
   of n lexemes, so the typo fallback reaches it and the candidate is refused:
   in practice the corpus vote refuses wrong joins rather than emitting
-  hyphenated queries. **Rule for the rebuild,
+  hyphenated queries.
+- **Rebuilt kinds, descriptive only (2026-12-01).** `build --kinds
+  identifier-split,phrase-unmatchable` at `06672f7`, seed 20260918, 2,487 s,
+  into `~/.local/share/cementic/eval/hard-queries-rebuilt.json` (SHA-256
+  `2d9ff801…78f52d`); candidates tried 2,147 and 12,753 per 60 accepted. Logs:
+  `build-rebuilt.log`, `arms-rebuilt.log`, `ablate-rebuilt.log`. Oracle check
+  PASS (`lexical_only` recall@10 0.000 on both). Recall@10, registered set →
+  rebuilt:
+
+  | kind | shipped | `vector_only` |
+  |---|---|---|
+  | identifier-split | 0.067 → 0.133 | 0.067 → 0.133 |
+  | phrase-unmatchable | 0.083 → 0.217 | 0.100 → 0.250 |
+
+  A2's phrase question now reads: where the text configuration cannot match,
+  `vector_only` leads shipped (any-rank 6 better, 0 worse); shipped never gave
+  the lexical arm rank 1 on these 120 queries. The `ablate` A5 line printed on
+  this file is not a verdict (rule above). Residual defects, by reading:
+  `phrase-unmatchable` 7 of 60 still hold a joined non-word (missing spaces
+  next to math symbols, not line-break joins) and 3 start or end on half a
+  broken word; `identifier-split` has no 4-digit runs left, but about 20 of 60
+  are random strings short enough to pass the 4-part cap. **Rule for the rebuild,
   set before it runs:** the verdicts above stand as read from the registered
   set; the rebuilt `identifier-split` and `phrase-unmatchable` are scored
   descriptively only (shipped, `vector_only`, `lexical_only`, oracle check)
