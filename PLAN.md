@@ -1,86 +1,33 @@
 # cementic — architecture & design
 
-<!-- session-handoff:begin (2026-11-30) -->
+<!-- session-handoff:begin (2026-11-30, corrected 2026-12-01) -->
 ## Where the work stands
 
-**Entry point:** Wave A, Phase 2: live runs, half done. Read "Phase 2
-pre-registration, 2026-11-30" and "A3 set as built" (both under "Wave A" in
-the execution order). Then do these, in order:
-1. Check that the A3 set is sound before reading any verdict. The shipped
-   numbers below came out far below the pre-registered prediction, so treat
-   that as a possible builder defect until checked (`debug-ml-research`).
-   - Run `arms` on both files. The pre-registered oracle check: `ablate`
-     must show `lexical_only` recall@10 exactly 0 on the four lexically
-     unreachable kinds.
-   - Read about 5 queries of each of those kinds next to their gold
-     documents, locally. The query text comes from the user's library, so
-     none of it goes in the repo.
-2. Finish the runs, one bare command each (listed below).
-3. Read the verdicts: one pooled `pair` per variant, and one pooled `ablate`.
-   Then write each verdict under its item, and the numbers to `LOG.md`.
+**Corrected 2026-12-01** (the Phase 2 runs finished this session; the lines
+below replace the 2026-11-30 entry point, runs table and open decisions).
 
-**User left mid-run (2026-11-30). Not yet routed:** results and numbers
-still to be written to `LOG.md` and to each item's verdict. They live in
-`~/.cache/cementic-phase2/` (below), outside the scratchpad.
+**Entry point:** Wave A, Phase 2 is read. Read "Phase 2 verdicts, 2026-12-01"
+under "Wave A", then:
+1. Integrate `claude/a3-builder-fix` (`2fe1f53` builder fix, then the docs
+   commit) once its independent review is repaired. The user fast-forwards
+   `main`.
+2. From the main checkout, rebuild the two fixed kinds at the default seed
+   into a new file (the registered file and its SHA stay), then `arms` and
+   `ablate` it, and read it descriptively (the rule in the verdicts block):
+   ```
+   uv run python scripts/measure_retrieval_quality.py build --kinds identifier-split,phrase-unmatchable -o /u/71/ibrahin1/unix/.local/share/cementic/eval/hard-queries-rebuilt.json
+   uv run python scripts/measure_retrieval_quality.py arms -q /u/71/ibrahin1/unix/.local/share/cementic/eval/hard-queries-rebuilt.json -o /u/71/ibrahin1/unix/.cache/cementic-phase2/arms-rebuilt.json
+   uv run python scripts/measure_retrieval_quality.py ablate -a /u/71/ibrahin1/unix/.cache/cementic-phase2/arms-rebuilt.json
+   ```
+3. Phase 3: production fixes for A5 (tie order) and D10 (secondary key), and a
+   new edit-distance lane for A4, each test-first in its own reviewed lane.
 
 **State:**
-- `main` holds Wave A Phase 1 (`bbeb633`, pushed) and the Phase 2 docs (the
-  pre-registration, the A3 build record and this block). The user
-  fast-forwarded them 2026-11-30; whether they are pushed is checked by
-  `git status -sb` (corrected 2026-11-30, the same day).
-- Doc commits are made in the clone `~/.cache/cementic-phase2-docs` on
-  `claude/wavea-phase2`, fetched back, and fast-forwarded by the user.
-- `src/` is unchanged since `e7c5cb5`. The service runs it, healthy on
-  2026-11-30, and needs no restart.
-
-**Phase 2 runs.** All are read-only. Ranks files and logs are in
-`~/.cache/cementic-phase2/` (logs under `logs/`).
-
-| run | ranks file | state |
-|---|---|---|
-| control `score` shipped | `control-shipped.json` | done, 239 s |
-| control `score` scoped-lexical | `control-scoped-lexical.json` | done |
-| control `score` lexical-tiebreak | `control-lexical-tiebreak.json` | done |
-| A3 `score` shipped | `hard-shipped.json` | done, 283 s |
-| A3 `score` scoped-lexical | none | stopped mid-run, not done |
-| A3 `score` lexical-tiebreak | none | not started |
-| `arms` control, `arms` A3, `ties`, `explain` | none | not started |
-
-Remaining commands, from the main checkout:
-```
-uv run python scripts/measure_retrieval_quality.py score -q /u/71/ibrahin1/unix/.local/share/cementic/eval/hard-queries.json --variant scoped-lexical --ranks-out /u/71/ibrahin1/unix/.cache/cementic-phase2/hard-scoped-lexical.json
-uv run python scripts/measure_retrieval_quality.py score -q /u/71/ibrahin1/unix/.local/share/cementic/eval/hard-queries.json --variant lexical-tiebreak --ranks-out /u/71/ibrahin1/unix/.cache/cementic-phase2/hard-lexical-tiebreak.json
-uv run python scripts/measure_retrieval_quality.py arms -q eval/queries.json -o /u/71/ibrahin1/unix/.cache/cementic-phase2/arms-control.json
-uv run python scripts/measure_retrieval_quality.py arms -q /u/71/ibrahin1/unix/.local/share/cementic/eval/hard-queries.json -o /u/71/ibrahin1/unix/.cache/cementic-phase2/arms-hard.json
-uv run python scripts/measure_retrieval_quality.py ties -q eval/queries.json
-uv run python scripts/measure_retrieval_quality.py ties -q /u/71/ibrahin1/unix/.local/share/cementic/eval/hard-queries.json
-uv run python scripts/measure_retrieval_quality.py explain -q eval/queries.json
-uv run python scripts/measure_retrieval_quality.py pair /u/71/ibrahin1/unix/.cache/cementic-phase2/control-shipped.json /u/71/ibrahin1/unix/.cache/cementic-phase2/control-scoped-lexical.json --also /u/71/ibrahin1/unix/.cache/cementic-phase2/hard-shipped.json /u/71/ibrahin1/unix/.cache/cementic-phase2/hard-scoped-lexical.json
-uv run python scripts/measure_retrieval_quality.py pair /u/71/ibrahin1/unix/.cache/cementic-phase2/control-shipped.json /u/71/ibrahin1/unix/.cache/cementic-phase2/control-lexical-tiebreak.json --also /u/71/ibrahin1/unix/.cache/cementic-phase2/hard-shipped.json /u/71/ibrahin1/unix/.cache/cementic-phase2/hard-lexical-tiebreak.json
-uv run python scripts/measure_retrieval_quality.py ablate -a /u/71/ibrahin1/unix/.cache/cementic-phase2/arms-control.json -a /u/71/ibrahin1/unix/.cache/cementic-phase2/arms-hard.json
-```
-Measured cost: 0.66 s per query (`arms` assumed the same), so all of the
-above takes about 35 min.
-
-**Numbers so far (shipped `score`, recall@1 / recall@10, n=60 each).**
-- Control: rare-token 0.633 / 0.983, title 0.783 / 0.883, phrase 0.100 /
-  1.000, phrase-typo 0.100 / 0.650.
-- A3, title-recall kinds: title 0.717 / 0.850, title-dropped 0.600 / 0.800,
-  title-reordered 0.700 / 0.867, paraphrase 0.483 / 0.783.
-- A3, lexically unreachable kinds: identifier-split 0.067 / 0.067,
-  typo-1word 0.017 / 0.050, typo-2word 0.100 / 0.183, phrase-unmatchable
-  0.017 / 0.083. The pre-registration predicted 0.2-0.6 recall@10 for
-  typo-1word; observed 0.05.
-- If item 1 finds the A3 set sound, A4's agent-proposed rule (below 0.8)
-  opens an edit-distance lane.
-
-**Open decisions (the user's):**
-- D10 vs the adoption rule. Asked 2026-11-30, not yet answered. Under the
-  rule, D10's secondary key ships only if it wins at p < 0.01. D10's own
-  entry wants it for reproducibility. The recommendation was "ships unless it
-  loses".
-- A4's 0.8 threshold is agent-proposed, marked for review in the
-  pre-registration.
+- Runs: all Phase 2 runs are done; files and logs in `~/.cache/cementic-phase2/`.
+  `LOG.md` does not exist in this repo; results live under their items here.
+- `src/` is unchanged since `e7c5cb5`. The service runs it and needs no restart.
+- Agent commits are made in the clone `~/.cache/cementic-a3fix3` on
+  `claude/a3-builder-fix`. The clone `~/.cache/cementic-phase2-docs` is gone.
 
 **Environment quirks (agent sessions):**
 - **Sandbox exclusion.** The live script runs outside the sandbox only as the
@@ -94,18 +41,27 @@ above takes about 35 min.
 - **Branches and history.** The commit hook refuses non-`claude/*` refs and
   merge commits, so integrate by rebasing onto a `claude/*` branch. Commit in
   a clone under `~/.cache/`, then `git fetch <clone> claude/x:claude/x` back.
-  The user fast-forwards `main`.
+  The user fast-forwards `main`. Make the clone with `git init <dir>`, then
+  `git -C <dir> fetch file://<main checkout> main:refs/remotes/origin/main`
+  and `git -C <dir> switch -c claude/x origin/main`: a plain `git clone`
+  creates a local `main` (refused), and fetching history straight into
+  `claude/x` is refused because old commits carry a `Co-Authored-By` trailer.
 - **zsh.** Write `"${t}:..."`, not `$t:c...` (zsh reads `:c` as a modifier).
 - **Tests.** Run them with the main `.venv/bin/python` and
   `PYTHONPATH=<tree>/src`. Run PG tests bare:
   `uv run pytest -m pg <abs tree>/tests/integration -q -p no:cacheprovider -o pythonpath=<abs tree>/src`.
+  Run a clone's unit tests with cwd in the clone (one test resolves a
+  relative path against cwd) and with
+  `TIKTOKEN_CACHE_DIR=~/.local/share/cementic/tiktoken` (the sandbox points
+  tiktoken at an empty temp cache and cannot download). Three
+  `test_embedding_runtime` tests fail in the sandbox on a model download.
 
 **Resume checks:**
 ```
-git -C ~/projects/cementic log -1 --oneline main            # expect bbeb633 or later
-git -C ~/projects/cementic log -1 --oneline claude/wavea-phase2
-sha256sum ~/.local/share/cementic/eval/hard-queries.json    # expect 5724f927...2a5e94f
-ls ~/.cache/cementic-phase2/                                # 4 ranks files, logs/
+git -C ~/projects/cementic log -1 --oneline main            # expect 7009de0 or later
+git -C ~/.cache/cementic-a3fix3 log --oneline -3 claude/a3-builder-fix
+sha256sum ~/.local/share/cementic/eval/hard-queries.json    # 5724f927...2a5e94f until the rebuild
+ls ~/.cache/cementic-phase2/ ~/.cache/cementic-phase2/logs/ # 6 ranks files, 2 arms files, logs
 cementic status && cementic doctor                          # run bare; expect workers running, doctor ok
 ```
 <!-- session-handoff:end -->
@@ -406,6 +362,23 @@ question):
   2026-11-24 A5 probe had been seen. On that stale, pre-fallback arms cache,
   `ablate` already reads A5 PASS, 18/0 entirely from the rare-token set, which
   is answerable by construction. Only the Phase 2 reading on fresh arms counts.
+
+### 2026-12-01 — decisions from the Phase 2 verdicts
+
+The user answered "1a,2a,3a" (2026-12-01) to three lettered options; the
+option texts as offered:
+- **A4: "Accept it: open an edit-distance lane, measured as a variant under
+  the adoption rule."** The 0.8 threshold was agent-proposed; it is now the
+  user's. *Rejected:* "Document the limit only: no new lane."
+- **D10: "Ship the secondary key unless it loses: it is for reproducibility."**
+  *Rejected:* "Follow the rule: it failed, so it doesn't ship."
+- **A3 builder: "Fix the builder now: keep the hyphen in real compounds, fix
+  the acronym split, drop numeric-only identifiers. Then rebuild A3 and
+  re-score the affected kinds."** *Rejected:* recording the defect and fixing
+  it later (the agent's recommendation). Agent-decided inside the fix: a
+  line-break join is decided by what documents other than the gold spell
+  (joined form only → join, hyphenated only → hyphen, neither or both →
+  candidate refused), not by a dictionary.
 
 ## Design principles
 
@@ -818,6 +791,55 @@ scored per variant with `--ranks-out`; every verdict comes from ONE pooled
 - Corpus change first: one duplicate filename blocked `build` (the
   `.orphans/` copy of a paper also at the library root). On 2026-11-30 the
   user moved that copy out of the library ("(a)").
+
+**Phase 2 verdicts, 2026-12-01** (read against the pre-registration above;
+the user's decisions are in the decision log, "Phase 2 verdicts"). Inputs: the
+registered A3 file (SHA `5724f927…`) and `eval/queries.json`, 840 queries
+pooled. Ranks files and full output: `~/.cache/cementic-phase2/`, logs under
+`logs/` (`ablate-pooled.log`, `pair-scoped-lexical.log`,
+`pair-lexical-tiebreak.log`, `ties-control.log`, `ties-hard.log`,
+`explain-control.log`, `arms-*.log`, `score-*.log`). Tree: `main` at `7009de0`,
+`src/` unchanged since `e7c5cb5`.
+- **Oracle check: PASS.** `lexical_only` recall@10 is 0.000 on all four
+  unreachable kinds, so verdicts may be read off the A3 set.
+- **A5, tie order: PASS, as predicted.** Pooled any-rank top 10: 18 better,
+  0 worse, p = 7.6e-06; no set worse at p < 0.05. All 18 are control
+  rare-token queries, which are answerable by construction (the registered
+  rival stands beside the verdict). Recall@1 does not move; rare-token MRR
+  0.717 → 0.734. Next: Phase 3 production fix (implement the tie order in
+  `combine`, with a test).
+- **C7, scoped lexical arm: FAIL, as predicted.** 4 better, 2 worse, p = 0.69,
+  all on rare-token. `explain` keeps GIN and adds no new SEQ (rare-token is
+  GIN+SEQ under both shipped and scoped). No production fix.
+- **D10, lexical secondary key: FAIL under the rule, as predicted; ships by
+  the user's decision.** 1 better, 2 worse, p = 1. `ties` confirms ties on
+  rare-token (86.7% of queries have tied matches). The predicted ties on the
+  typo kinds cannot be observed: typo-1word matches lexically for 1 of 60
+  queries, typo-2word for 0, by construction. The user decided 2026-12-01 that
+  the key ships unless it loses; 1/2 at p = 1 is not a loss, so it goes to
+  Phase 3 for reproducibility.
+- **A4, single-word typos: prediction missed in size, held in mechanism.**
+  Shipped recall@10: typo-1word 0.050, typo-2word 0.183 (predicted 0.2-0.6).
+  Shipped equals `vector_only` on both, as predicted. The miss was the assumed
+  `vector_only` level: on clean control rare-tokens it is 0.067. Both are below
+  0.8, which the user accepted as the threshold on 2026-12-01, so an
+  edit-distance fallback opens as a new lane, measured as a variant under the
+  rule. *Caveat:* the source tokens are each document's longest rare tokens,
+  mostly author names, affiliations and headers; how often users type such
+  tokens with a slip is not measured.
+- **A2's phrase question: no reading.** Observed `vector_only` 0.100,
+  shipped 0.083, `lexical_only` 0, as predicted, but the set is defective
+  (next bullet).
+- **A3 set defects, found by reading it after scoring.** `phrase-unmatchable`:
+  30 of 60 queries hold a non-word from a real compound joined at a line break
+  (`physicsconstrained`); the "lexical arm cannot reach it" filter selects for
+  exactly those joins. `identifier-split`: 16 of 60 are grant numbers, DOIs or
+  dates, plus encoded data and wrong acronym splits (`cact us`). Fixed on
+  `claude/a3-builder-fix` (`2fe1f53`, review pending). **Rule for the rebuild,
+  set before it runs:** the verdicts above stand as read from the registered
+  set; the rebuilt `identifier-split` and `phrase-unmatchable` are scored
+  descriptively only (shipped, `vector_only`, `lexical_only`, oracle check)
+  and do not re-open A5, C7 or D10.
 
 *Phase 3 — decisions and fixes.* Each verdict is written here, under its item,
 against its rule. Passing items get production fixes in parallel reviewed
