@@ -835,7 +835,14 @@ pooled. Ranks files and full output: `~/.cache/cementic-phase2/`, logs under
   (`physicsconstrained`); the "lexical arm cannot reach it" filter selects for
   exactly those joins. `identifier-split`: 16 of 60 are grant numbers, DOIs or
   dates, plus encoded data and wrong acronym splits (`cact us`). Fixed on
-  `claude/a3-builder-fix` (`2fe1f53`, review pending). **Rule for the rebuild,
+  `claude/a3-builder-fix` (`2fe1f53` plus three repair commits after three
+  independent reviews; the last repair is the third reviewer's own executed
+  variant). Known leaks, accepted: `GoogLeNet` and `ComplEx` still split into
+  syllables, since the rule uses no dictionary. A second
+  reviewer observed that a kept compound hyphen leaves the gold holding n-1
+  of n lexemes, so the typo fallback reaches it and the candidate is refused:
+  in practice the corpus vote refuses wrong joins rather than emitting
+  hyphenated queries. **Rule for the rebuild,
   set before it runs:** the verdicts above stand as read from the registered
   set; the rebuilt `identifier-split` and `phrase-unmatchable` are scored
   descriptively only (shipped, `vector_only`, `lexical_only`, oracle check)
