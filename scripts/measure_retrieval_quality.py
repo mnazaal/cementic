@@ -644,8 +644,9 @@ def is_typed_identifier(token: str) -> bool:
     (a run of four or more digits), encoded data (more than
     `IDENTIFIER_MAX_PARTS` parts), a one-letter fragment a case split cuts off
     (`CLaboratory` -> `c laboratory`), and an acronym's plural split off
-    (`CACTUs`). A one-character part between separators stays: `GPT-4`,
-    `ROUGE-L`.
+    (`CACTUs`), and a mixed-case acronym cut into syllables (`LoRA` -> `lo
+    ra`, `ConvNeXt` -> `conv ne xt`). A one-character part between separators
+    stays: `GPT-4`, `ROUGE-L`.
     """
     parts = [p for p in IDENTIFIER_BOUNDARY_RE.split(token) if p]
     case_fragments = [
@@ -659,6 +660,10 @@ def is_typed_identifier(token: str) -> bool:
         or any(len(p) == 1 and p.isalpha() for p in case_fragments)
         or re.search(r"\d{4}", token)
         or ACRONYM_PLURAL_RE.search(token)
+        or any(
+            len(a) <= 2 and a.istitle() and (b.isupper() or len(b) <= 2)
+            for a, b in zip(parts, parts[1:], strict=False)
+        )
     )
 
 
@@ -755,7 +760,7 @@ def _as_line_breaks(raw: str) -> str:
     hyphen, so deleting it is always right; only hard line-break hyphens are
     ambiguous.
     """
-    return unicodedata.normalize("NFKC", raw.replace(SOFT_HYPHEN, ""))
+    return unicodedata.normalize("NFKC", re.sub(f"{SOFT_HYPHEN}\\s*", "", raw))
 
 
 def break_joins(raw: str) -> list[tuple[str, str]]:

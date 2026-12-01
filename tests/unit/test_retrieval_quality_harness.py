@@ -907,6 +907,10 @@ class TestIdentifierCandidates:
             "CLaboratory",  # one-letter part
             "CACTUs",  # plural tail split off an acronym
             "CapSNARKs",
+            "LoRA",  # mixed-case acronyms cut into syllables
+            "PaLM",
+            "NeRF",
+            "ConvNeXt",
         ],
     )
     def test_drops_tokens_nobody_types_as_an_identifier(self, token: str) -> None:
@@ -924,6 +928,8 @@ class TestIdentifierCandidates:
             "VGG-16",
             "GPT-4",
             "ROUGE-L",
+            "XLNet",
+            "AlphaGo",
         ],
     )
     def test_keeps_identifiers_a_person_types(self, token: str) -> None:
@@ -1004,6 +1010,7 @@ class TestNormalizeMangled:
         [
             ("with­in the model", "within the model"),
             ("op­ti­miza­tion of large models", "optimization of large models"),
+            ("robust opti­\nmization of models", "robust optimization of models"),
         ],
     )
     def test_a_soft_hyphen_is_always_deleted(self, raw: str, clean: str) -> None:
@@ -1455,6 +1462,10 @@ class TestResolveBreakJoins:
         compounds = harness.resolve_break_joins(conn, raw, QUIXOTIC)
         assert compounds == frozenset({("physics", "constrained")})
         assert harness.normalize_mangled(raw, compounds) == "training a physics-constrained model"
+
+    def test_refuses_when_both_forms_are_attested(self) -> None:
+        conn = self.with_chunks("Co-operation and cooperation both occur.")
+        assert harness.resolve_break_joins(conn, "close co- operation here", QUIXOTIC) is None
 
     def test_refuses_when_neither_form_is_attested(self) -> None:
         conn = FakeConnection()
