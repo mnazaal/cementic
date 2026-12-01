@@ -930,6 +930,10 @@ class TestIdentifierCandidates:
             "ROUGE-L",
             "XLNet",
             "AlphaGo",
+            "R-CNN",
+            "L-BFGS",
+            "T5-XL",
+            "Bi-LSTM",
         ],
     )
     def test_keeps_identifiers_a_person_types(self, token: str) -> None:
@@ -1011,6 +1015,7 @@ class TestNormalizeMangled:
             ("with­in the model", "within the model"),
             ("op­ti­miza­tion of large models", "optimization of large models"),
             ("robust opti­\nmization of models", "robust optimization of models"),
+            ("ends opti­\n\nNext para", "ends opti Next para"),
         ],
     )
     def test_a_soft_hyphen_is_always_deleted(self, raw: str, clean: str) -> None:

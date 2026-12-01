@@ -649,20 +649,22 @@ def is_typed_identifier(token: str) -> bool:
     stays: `GPT-4`, `ROUGE-L`.
     """
     parts = [p for p in IDENTIFIER_BOUNDARY_RE.split(token) if p]
-    case_fragments = [
-        p
+    # Case splits only, segment by segment: a part between separators is
+    # whatever the author typed (`R-CNN`, `GPT-4`), so no rule below applies to it.
+    case_splits = [
+        pieces
         for segment in re.split(r"[-_]", token)
-        for p in IDENTIFIER_BOUNDARY_RE.split(segment)
-        if len(IDENTIFIER_BOUNDARY_RE.split(segment)) > 1
+        if len(pieces := [p for p in IDENTIFIER_BOUNDARY_RE.split(segment) if p]) > 1
     ]
     return not (
         len(parts) > IDENTIFIER_MAX_PARTS
-        or any(len(p) == 1 and p.isalpha() for p in case_fragments)
+        or any(len(p) == 1 and p.isalpha() for pieces in case_splits for p in pieces)
         or re.search(r"\d{4}", token)
         or ACRONYM_PLURAL_RE.search(token)
         or any(
             len(a) <= 2 and a.istitle() and (b.isupper() or len(b) <= 2)
-            for a, b in zip(parts, parts[1:], strict=False)
+            for pieces in case_splits
+            for a, b in zip(pieces, pieces[1:], strict=False)
         )
     )
 
@@ -760,7 +762,7 @@ def _as_line_breaks(raw: str) -> str:
     hyphen, so deleting it is always right; only hard line-break hyphens are
     ambiguous.
     """
-    return unicodedata.normalize("NFKC", re.sub(f"{SOFT_HYPHEN}\\s*", "", raw))
+    return unicodedata.normalize("NFKC", re.sub(f"{SOFT_HYPHEN}[ \\t]*\\n?[ \\t]*", "", raw))
 
 
 def break_joins(raw: str) -> list[tuple[str, str]]:
